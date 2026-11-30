@@ -1,0 +1,228 @@
+// rust_engine forward renderer: PBR shading, shadow-mapped sun, point lights,
+// hemispheric ambient, procedural sky, ACES tonemapping.
+
+struct Camera {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    position: vec4<f32>,
+};
+
+struct PointLight {
+    position: vec4<f32>, // w = range
+    color: vec4<f32>,    // rgb * intensity
+};
+
+const MAX_POINT_LIGHTS: u32 = 16u;
+
+struct Lights {
+    light_view_proj: mat4x4<f32>,
+    sun_direction: vec4<f32>, // xyz = direction light travels, w = shadows on
+    sun_color: vec4<f32>,
+    ambient_sky: vec4<f32>,
+    ambient_ground: vec4<f32>,
+    sky_zenith: vec4<f32>,
+    sky_horizon: vec4<f32>,
+    counts: vec4<u32>,        // x = point light count
+    points: array<PointLight, 16>,
+};
+
+@group(0) @binding(0) var<uniform> camera: Camera;
+@group(0) @binding(1) var<uniform> lights: Lights;
+@group(0) @binding(2) var shadow_map: texture_depth_2d;
+@group(0) @binding(3) var shadow_sampler: sampler_comparison;
+
+struct VertexIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct InstanceIn {
+    @location(3) m0: vec4<f32>,
+    @location(4) m1: vec4<f32>,
+    @location(5) m2: vec4<f32>,
+    @location(6) m3: vec4<f32>,
+    @location(7) n0: vec3<f32>,
+    @location(8) n1: vec3<f32>,
+    @location(9) n2: vec3<f32>,
+    @location(10) color: vec4<f32>,
+    @location(11) material: vec4<f32>, // roughness, metallic, emissive, unlit
+};
+
+struct VertexOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) material: vec4<f32>,
+};
+
+@vertex
+fn vs_main(v: VertexIn, i: InstanceIn) -> VertexOut {
+    let model = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
+    let normal_matrix = mat3x3<f32>(i.n0, i.n1, i.n2);
+    let world = model * vec4<f32>(v.position, 1.0);
+    var out: VertexOut;
+    out.clip = camera.view_proj * world;
+    out.world_pos = world.xyz;
+    out.normal = normal_matrix * v.normal;
+    out.color = i.color;
+    out.material = i.material;
+    return out;
+}
+
+@vertex
+fn vs_shadow(v: VertexIn, i: InstanceIn) -> @builtin(position) vec4<f32> {
+    let model = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
+    return lights.light_view_proj * model * vec4<f32>(v.position, 1.0);
+}
+
+const PI: f32 = 3.14159265;
+
+fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = r * r / 8.0;
+    let gv = n_dot_v / (n_dot_v * (1.0 - k) + k);
+    let gl = n_dot_l / (n_dot_l * (1.0 - k) + k);
+    return gv * gl;
+}
+
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (1.0 - f0) * pow(1.0 - cos_theta, 5.0);
+}
+
+// Outgoing radiance for one light of unit intensity (caller multiplies color).
+fn brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, albedo: vec3<f32>, roughness: f32, metallic: f32) -> vec3<f32> {
+    let h = normalize(v + l);
+    let n_dot_l = max(dot(n, l), 0.0);
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let n_dot_h = max(dot(n, h), 0.0);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
+    let d = distribution_ggx(n_dot_h, roughness);
+    let g = geometry_smith(n_dot_v, n_dot_l, roughness);
+    let specular = d * g * f / (4.0 * n_dot_v * n_dot_l + 1e-4);
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    return (kd * albedo / PI + specular) * n_dot_l;
+}
+
+fn sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+    if lights.sun_direction.w < 0.5 {
+        return 1.0;
+    }
+    // Normal-offset to fight acne on surfaces at grazing angles.
+    let slope = 1.0 - max(dot(n, l), 0.0);
+    let offset_pos = world_pos + n * (0.02 + 0.06 * slope);
+    let p = lights.light_view_proj * vec4<f32>(offset_pos, 1.0);
+    let ndc = p.xyz / p.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
+    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0 {
+        return 1.0;
+    }
+    let texel = 1.0 / f32(textureDimensions(shadow_map).x);
+    var sum = 0.0;
+    for (var x = -1; x <= 1; x++) {
+        for (var y = -1; y <= 1; y++) {
+            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * texel, ndc.z - 0.0015);
+        }
+    }
+    return sum / 9.0;
+}
+
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - cos_theta, 5.0);
+}
+
+// Sky gradient (no sun disc); also used as a cheap environment map.
+fn sky_color(dir: vec3<f32>) -> vec3<f32> {
+    if dir.y >= 0.0 {
+        return mix(lights.sky_horizon.rgb, lights.sky_zenith.rgb, pow(dir.y, 0.6));
+    }
+    return mix(lights.sky_horizon.rgb, lights.ambient_ground.rgb * 0.5, pow(-dir.y, 0.4));
+}
+
+fn aces(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let albedo = in.color.rgb;
+    if in.material.w > 0.5 {
+        return vec4<f32>(albedo, 1.0);
+    }
+    let n = normalize(in.normal);
+    let v = normalize(camera.position.xyz - in.world_pos);
+    let roughness = clamp(in.material.x, 0.05, 1.0);
+    let metallic = clamp(in.material.y, 0.0, 1.0);
+
+    var color = vec3<f32>(0.0);
+
+    // Sun
+    let l = normalize(-lights.sun_direction.xyz);
+    color += brdf(n, v, l, albedo, roughness, metallic) * lights.sun_color.rgb * sun_shadow(in.world_pos, n, l);
+
+    // Point lights with a smooth range falloff.
+    let count = min(lights.counts.x, MAX_POINT_LIGHTS);
+    for (var i = 0u; i < count; i++) {
+        let light = lights.points[i];
+        let to_light = light.position.xyz - in.world_pos;
+        let dist = length(to_light);
+        let range = light.position.w;
+        let window = clamp(1.0 - pow(dist / range, 4.0), 0.0, 1.0);
+        let attenuation = window * window / (dist * dist + 1.0);
+        color += brdf(n, v, to_light / dist, albedo, roughness, metallic) * light.color.rgb * attenuation;
+    }
+
+    // Ambient: hemispheric diffuse + sky-gradient reflections.
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let f_amb = fresnel_schlick_roughness(n_dot_v, f0, roughness);
+    let hemi = mix(lights.ambient_ground.rgb, lights.ambient_sky.rgb, n.y * 0.5 + 0.5);
+    let r = reflect(-v, n);
+    let env = mix(sky_color(r), hemi, roughness * roughness);
+    let kd = (vec3<f32>(1.0) - f_amb) * (1.0 - metallic);
+    color += kd * hemi * albedo * lights.ambient_sky.w + f_amb * env;
+    color += albedo * in.material.z;
+
+    return vec4<f32>(aces(color), 1.0);
+}
+
+// ---- Sky: fullscreen triangle drawn at the far plane ----
+
+struct SkyOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) idx: u32) -> SkyOut {
+    let uv = vec2<f32>(f32((idx << 1u) & 2u), f32(idx & 2u));
+    let pos = uv * 2.0 - 1.0;
+    var out: SkyOut;
+    out.clip = vec4<f32>(pos, 1.0, 1.0);
+    out.ndc = pos;
+    return out;
+}
+
+@fragment
+fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+    let far = camera.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
+    let dir = normalize(far.xyz / far.w - camera.position.xyz);
+    var color = sky_color(dir);
+    let sun = max(dot(dir, -normalize(lights.sun_direction.xyz)), 0.0);
+    color += lights.sun_color.rgb * (pow(sun, 1500.0) * 4.0 + pow(sun, 12.0) * 0.08);
+    return vec4<f32>(min(color, vec3<f32>(1.0)), 1.0);
+}
