@@ -70,7 +70,7 @@ pub mod prelude {
     pub use crate::camera::{Camera, FlyCamera};
     pub use crate::components::{Lighting, Material, MeshRenderer, PointLight};
     pub use crate::input::{Input, KeyCode, MouseButton};
-    pub use crate::mesh::{Mesh, Vertex};
+    pub use crate::mesh::{srgb, Mesh, Vertex};
     pub use crate::physics::{BodyType, Collider, Physics, RayHit, RigidBody};
     pub use crate::renderer::{MeshHandle, Renderer};
     pub use crate::time::Time;

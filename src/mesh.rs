@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use glam::{Vec2, Vec3};
+use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use std::f32::consts::PI;
 use std::path::Path;
 
@@ -10,12 +10,28 @@ pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    /// Linear RGBA, multiplied with the material's base color.
+    pub color: [f32; 4],
 }
 
 impl Vertex {
+    /// A white vertex.
     pub fn new(position: Vec3, normal: Vec3, uv: Vec2) -> Self {
-        Self { position: position.into(), normal: normal.into(), uv: uv.into() }
+        Self { position: position.into(), normal: normal.into(), uv: uv.into(), color: [1.0; 4] }
     }
+
+    pub fn with_color(mut self, color: Vec4) -> Self {
+        self.color = color.into();
+        self
+    }
+}
+
+/// sRGB (0..1) to a linear RGBA vertex color.
+pub fn srgb(r: f32, g: f32, b: f32) -> Vec4 {
+    fn lin(c: f32) -> f32 {
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+    Vec4::new(lin(r), lin(g), lin(b), 1.0)
 }
 
 /// CPU-side triangle mesh (counter-clockwise front faces).
@@ -161,6 +177,90 @@ impl Mesh {
         Ok(mesh)
     }
 
+    /// Box between -size/2 and size/2 whose top face is `top` (x, z) wide
+    /// instead of `size` (x, z): a frustum/wedge. Useful for blades, stocks,
+    /// boots and other tapered parts. `top_offset` shifts the top face.
+    pub fn tapered_box(size: Vec3, top: Vec2, top_offset: Vec2) -> Self {
+        let (h, b) = (size * 0.5, Vec2::new(size.x, size.z) * 0.5);
+        let t = top * 0.5;
+        let lo = |x: f32, z: f32| Vec3::new(x, -h.y, z);
+        let hi = |x: f32, z: f32| Vec3::new(x + top_offset.x, h.y, z + top_offset.y);
+        let (l0, l1, l2, l3) = (lo(-b.x, -b.y), lo(b.x, -b.y), lo(b.x, b.y), lo(-b.x, b.y));
+        let (u0, u1, u2, u3) = (hi(-t.x, -t.y), hi(t.x, -t.y), hi(t.x, t.y), hi(-t.x, t.y));
+        let mut m = Mesh::default();
+        m.push_polygon(&[l0, l1, l2, l3]); // bottom (faces -Y)
+        m.push_polygon(&[u3, u2, u1, u0]); // top
+        m.push_polygon(&[l3, l2, u2, u3]); // +Z
+        m.push_polygon(&[l1, l0, u0, u1]); // -Z
+        m.push_polygon(&[l2, l1, u1, u2]); // +X
+        m.push_polygon(&[l0, l3, u3, u0]); // -X
+        m
+    }
+
+    /// Add a flat-shaded convex polygon. Vertices must wind counter-clockwise
+    /// seen from the side the face should be visible from.
+    pub fn push_polygon(&mut self, points: &[Vec3]) {
+        if points.len() < 3 {
+            return;
+        }
+        let mut n = Vec3::ZERO;
+        for i in 1..points.len() - 1 {
+            n += (points[i] - points[0]).cross(points[i + 1] - points[0]);
+        }
+        let n = n.normalize_or(Vec3::Y);
+        let base = self.vertices.len() as u32;
+        for p in points {
+            self.vertices.push(Vertex::new(*p, n, Vec2::ZERO));
+        }
+        for i in 1..points.len() as u32 - 1 {
+            self.indices.extend_from_slice(&[base, base + i, base + i + 1]);
+        }
+    }
+
+    /// Append `other`, transformed by `transform` and tinted by `color`
+    /// (multiplied with its vertex colors). Build detailed multi-colored
+    /// models out of primitives this way: one mesh, one draw call.
+    pub fn append(&mut self, other: &Mesh, transform: Mat4, color: Vec4) {
+        let normal_matrix = Mat3::from_mat4(transform).inverse().transpose();
+        let base = self.vertices.len() as u32;
+        let flip = transform.determinant() < 0.0;
+        for v in &other.vertices {
+            let mut out = *v;
+            out.position = transform.transform_point3(Vec3::from(v.position)).into();
+            out.normal = (normal_matrix * Vec3::from(v.normal)).normalize_or(Vec3::Y).into();
+            out.color = (Vec4::from(v.color) * color).into();
+            self.vertices.push(out);
+        }
+        for tri in other.indices.chunks_exact(3) {
+            if flip {
+                self.indices.extend_from_slice(&[base + tri[0], base + tri[2], base + tri[1]]);
+            } else {
+                self.indices.extend(tri.iter().map(|i| base + i));
+            }
+        }
+    }
+
+    /// Shorthand: append a box of `size` centered at `center`, rotated by `rotation`.
+    pub fn add_box(&mut self, center: Vec3, size: Vec3, rotation: glam::Quat, color: Vec4) {
+        self.append(&Mesh::cube(), Mat4::from_scale_rotation_translation(size, rotation, center), color);
+    }
+
+    /// Set every vertex color.
+    pub fn colored(mut self, color: Vec4) -> Self {
+        for v in &mut self.vertices {
+            v.color = color.into();
+        }
+        self
+    }
+
+    /// Axis-aligned bounds (min, max).
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        self.vertices.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), v| {
+            let p = Vec3::from(v.position);
+            (lo.min(p), hi.max(p))
+        })
+    }
+
     /// Recompute smooth, area-weighted vertex normals.
     pub fn compute_normals(&mut self) {
         let mut normals = vec![Vec3::ZERO; self.vertices.len()];
@@ -206,6 +306,29 @@ mod tests {
             let avg = v.iter().map(|v| Vec3::from(v.normal)).sum::<Vec3>();
             assert!(face.dot(avg) > 0.0, "inward-facing triangle {tri:?}");
         }
+    }
+
+    #[test]
+    fn append_transforms_and_tints() {
+        let mut m = Mesh::default();
+        m.append(&Mesh::cube(), Mat4::from_translation(Vec3::X * 2.0), Vec4::new(1.0, 0.0, 0.0, 1.0));
+        m.add_box(Vec3::ZERO, Vec3::splat(2.0), glam::Quat::IDENTITY, Vec4::ONE);
+        assert_eq!(m.vertices.len(), 48);
+        let (lo, hi) = m.bounds();
+        assert_eq!((lo, hi), (Vec3::splat(-1.0), Vec3::new(2.5, 1.0, 1.0)));
+        assert_eq!(m.vertices[0].color, [1.0, 0.0, 0.0, 1.0]);
+        assert_outward_winding(&m);
+        // Mirrored transforms keep outward winding.
+        let mut mirrored = Mesh::default();
+        mirrored.append(&Mesh::cube(), Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)), Vec4::ONE);
+        assert_outward_winding(&mirrored);
+    }
+
+    #[test]
+    fn tapered_box_winds_outward() {
+        let m = Mesh::tapered_box(Vec3::new(1.0, 2.0, 1.0), Vec2::new(0.2, 0.4), Vec2::new(0.1, 0.0));
+        assert_eq!(m.indices.len(), 36);
+        assert_outward_winding(&m);
     }
 
     #[test]

@@ -11,7 +11,7 @@ A small, modular 3D game engine written in Rust. Free to use for any game (MIT l
 | **Rendering** | [wgpu](https://wgpu.rs) forward renderer (Vulkan / Metal / DX12 / GL). Metallic-roughness PBR (GGX), directional sun with 2048² PCF shadow map (texel-snapped, so no shimmering), up to 16 point lights, hemispheric ambient + sky reflections, 4× MSAA, ACES tonemapping, procedural sky with sun disc. Automatic GPU instancing: one draw call per mesh. |
 | **ECS** | Entities & components via [hecs](https://github.com/Ralith/hecs). Any Rust struct can be a component. |
 | **Physics** | Fixed 120 Hz timestep, sphere and box colliders, sort-and-sweep broadphase, sequential-impulse solver with restitution and friction, positional correction (stable stacks), raycasts, contact reporting. Dynamic, static and kinematic bodies. |
-| **Meshes** | Cube, sphere, cylinder and plane primitives, plus Wavefront OBJ loading (normals generated if missing). |
+| **Meshes** | Cube, sphere, cylinder, plane and tapered-box primitives, arbitrary convex polygons, Wavefront OBJ loading, and per-vertex colors: build detailed multi-colored models from transformed primitives with `Mesh::append` / `add_box`, rendered in one draw call. |
 | **Camera / Input / Time** | Perspective camera, WASD + mouse fly-camera, screen-to-world rays, keyboard & mouse state (`down` / `pressed` / `released`), typed text for text fields, frame timing and FPS. |
 | **Collision** | Quake-style convex brushes (boxes, ramps, surf ridges, any plane set) with swept-box traces (the basis for FPS character controllers), ray segments through solids (bullet penetration) and brush→mesh generation. |
 | **UI** | Immediate-mode 2D overlay: rectangles and 8×8 bitmap text, drawn on top of the 3D scene. |

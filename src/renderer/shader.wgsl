@@ -35,6 +35,7 @@ struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(13) color: vec4<f32>,
 };
 
 struct InstanceIn {
@@ -68,7 +69,7 @@ fn vs_main(v: VertexIn, i: InstanceIn) -> VertexOut {
     out.clip = camera.view_proj * world;
     out.world_pos = world.xyz;
     out.normal = normal_matrix * v.normal;
-    out.color = i.color;
+    out.color = i.color * v.color;
     out.material = i.material;
     out.extra = i.extra;
     return out;

@@ -218,7 +218,7 @@ impl Renderer {
             entries: &[wgpu::BindGroupEntry { binding: 1, resource: lights_buffer.as_entire_binding() }],
         });
 
-        let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+        let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 13 => Float32x4];
         let instance_attrs = wgpu::vertex_attr_array![
             3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
             7 => Float32x3, 8 => Float32x3, 9 => Float32x3,
