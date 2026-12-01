@@ -138,11 +138,10 @@ fn palette_mode_only_outputs_palette_colors() {
 #[test]
 fn textured_sky_draws_clouds() {
     let Ok(mut renderer) = Renderer::new_headless(32, 32) else { return };
-    let red = vec![255u8, 0, 0, 255].repeat(16);
+    let red = [255u8, 0, 0, 255].repeat(16);
     let tex = renderer.add_texture(&red, 4, 4).unwrap();
     let world = World::new();
-    let mut camera = Camera::default();
-    camera.pitch = 0.6;
+    let camera = Camera { pitch: 0.6, ..Default::default() };
     let sky = Lighting { sky_texture: Some(tex), ..Default::default() };
     let px = renderer.render_to_image(&world, &camera, &sky).get_pixel(16, 8).0;
     assert!(px[0] > 120 && px[1] < 40 && px[2] < 40, "{px:?}");
