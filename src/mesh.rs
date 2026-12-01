@@ -141,6 +141,79 @@ impl Mesh {
         mesh
     }
 
+    /// Tapered cylinder (cone when one radius is 0) of height 1 along Y,
+    /// centered at the origin, with smooth sides and flat caps.
+    pub fn frustum(segments: u32, bottom_radius: f32, top_radius: f32) -> Self {
+        let segments = segments.max(3);
+        let mut mesh = Mesh::default();
+        let slope = bottom_radius - top_radius;
+        for j in 0..=segments {
+            let t = 2.0 * PI * j as f32 / segments as f32;
+            let (c, s) = (t.cos(), t.sin());
+            let n = Vec3::new(c, slope, s).normalize();
+            let u = j as f32 / segments as f32;
+            mesh.vertices.push(Vertex::new(Vec3::new(c * top_radius, 0.5, s * top_radius), n, Vec2::new(u, 0.0)));
+            mesh.vertices.push(Vertex::new(Vec3::new(c * bottom_radius, -0.5, s * bottom_radius), n, Vec2::new(u, 1.0)));
+        }
+        for j in 0..segments {
+            let top = j * 2;
+            let bottom = top + 1;
+            mesh.indices.extend_from_slice(&[top, top + 2, bottom, top + 2, bottom + 2, bottom]);
+        }
+        for (y, r, n) in [(0.5, top_radius, Vec3::Y), (-0.5, bottom_radius, Vec3::NEG_Y)] {
+            if r <= 0.0 {
+                continue;
+            }
+            let ring: Vec<Vec3> = (0..segments)
+                .map(|j| {
+                    let t = 2.0 * PI * j as f32 / segments as f32;
+                    Vec3::new(t.cos() * r, y, t.sin() * r)
+                })
+                .collect();
+            if n.y > 0.0 {
+                mesh.push_polygon(&ring.iter().rev().copied().collect::<Vec<_>>());
+            } else {
+                mesh.push_polygon(&ring);
+            }
+        }
+        mesh
+    }
+
+    /// Box of `size` centered at the origin with chamfered edges and corners
+    /// (`bevel` is the chamfer width). Looks much less blocky than a cube.
+    pub fn beveled_box(size: Vec3, bevel: f32) -> Self {
+        let h = size * 0.5;
+        let b = bevel.clamp(0.0, h.min_element() * 0.95);
+        let mut planes = Vec::new();
+        let mut add = |n: Vec3| {
+            let n = n.normalize();
+            // Support distance of the box shrunk by the bevel along this normal.
+            let d = n.abs().dot(h) - b * (n.abs().element_sum() - 1.0) / n.abs().element_sum().sqrt() * 0.9;
+            planes.push(crate::collision::Plane::new(n, d));
+        };
+        for x in [-1.0f32, 0.0, 1.0] {
+            for y in [-1.0f32, 0.0, 1.0] {
+                for z in [-1.0f32, 0.0, 1.0] {
+                    if x != 0.0 || y != 0.0 || z != 0.0 {
+                        add(Vec3::new(x, y, z));
+                    }
+                }
+            }
+        }
+        match crate::collision::Brush::from_planes(planes) {
+            Some(brush) => brush.mesh(),
+            None => Mesh::cube(),
+        }
+        .scaled_uv()
+    }
+
+    fn scaled_uv(mut self) -> Self {
+        for v in &mut self.vertices {
+            v.uv = [v.uv[0] * 4.0, v.uv[1] * 4.0];
+        }
+        self
+    }
+
     /// Load every model in a Wavefront OBJ file and merge them into one mesh.
     /// Missing normals are generated.
     pub fn load_obj(path: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -322,6 +395,19 @@ mod tests {
         let mut mirrored = Mesh::default();
         mirrored.append(&Mesh::cube(), Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)), Vec4::ONE);
         assert_outward_winding(&mirrored);
+    }
+
+    #[test]
+    fn frustum_and_beveled_box_are_closed_and_outward() {
+        let f = Mesh::frustum(12, 0.5, 0.25);
+        assert_outward_winding(&f);
+        let (lo, hi) = f.bounds();
+        assert!((hi.y - 0.5).abs() < 1e-5 && (lo.x + 0.5).abs() < 1e-3);
+        let b = Mesh::beveled_box(Vec3::new(1.0, 0.5, 2.0), 0.1);
+        assert_outward_winding(&b);
+        let (lo, hi) = b.bounds();
+        assert!((hi - Vec3::new(0.5, 0.25, 1.0)).abs().max_element() < 1e-3, "{lo} {hi}");
+        assert!(b.indices.len() / 3 > 12, "bevels add faces");
     }
 
     #[test]
