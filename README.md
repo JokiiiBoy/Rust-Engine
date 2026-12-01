@@ -1,6 +1,6 @@
 # Rust Engine
 
-A small, modular 3D game engine written in Rust.
+A small, modular 3D game engine written in Rust. Free to use for any game (MIT license).
 
 ![Demo scene](docs/screenshot.png)
 
@@ -12,20 +12,31 @@ A small, modular 3D game engine written in Rust.
 | **ECS** | Entities & components via [hecs](https://github.com/Ralith/hecs). Any Rust struct can be a component. |
 | **Physics** | Fixed 120 Hz timestep, sphere and box colliders, sort-and-sweep broadphase, sequential-impulse solver with restitution and friction, positional correction (stable stacks), raycasts, contact reporting. Dynamic, static and kinematic bodies. |
 | **Meshes** | Cube, sphere, cylinder and plane primitives, plus Wavefront OBJ loading (normals generated if missing). |
-| **Camera / Input / Time** | Perspective camera, WASD + mouse fly-camera, screen-to-world rays, keyboard & mouse state (`down` / `pressed` / `released`), frame timing and FPS. |
+| **Camera / Input / Time** | Perspective camera, WASD + mouse fly-camera, screen-to-world rays, keyboard & mouse state (`down` / `pressed` / `released`), typed text for text fields, frame timing and FPS. |
+| **Collision** | Quake-style convex brushes (boxes, ramps, surf ridges, any plane set) with swept-box traces (the basis for FPS character controllers), ray segments through solids (bullet penetration) and brush→mesh generation. |
+| **UI** | Immediate-mode 2D overlay: rectangles and 8×8 bitmap text, drawn on top of the 3D scene. |
+| **Audio** | Fire-and-forget sound playback with distance attenuation and stereo panning (default `audio` feature; ALSA on Linux). |
+| **Networking** | serde messages over non-blocking UDP (broadcast capable, for LAN discovery), with simulated latency, jitter and packet loss for testing. |
 | **Headless** | `Renderer::new_headless` + `render_to_image` render to a PNG with no window, for tests, CI and thumbnails. |
 
 ## Quick start
 
 ```bash
-cargo run --release --example demo         # interactive demo
+cargo run --release --example demo         # interactive physics demo
 cargo run --release --example screenshot   # renders screenshot.png headlessly
 cargo test                                 # unit + GPU integration tests
 ```
 
 **Demo controls:** hold right mouse + move to look · WASD fly · Space/E up · Q/Ctrl down · Shift sprint · scroll changes speed · **left click** shoots a ball · **F** drops a crate where you look · **R** resets · **P** pauses physics · **L** toggles shadows · **Esc** quits.
 
-On Linux you need the usual windowing libs (`libxkbcommon-x11`, plus X11 or Wayland) and a Vulkan or GL driver.
+On Linux you need `pkg-config`, `libasound2-dev` (audio), `libxkbcommon-x11-0` (X11 or Wayland) and a Vulkan or GL driver (`mesa-vulkan-drivers`). Build without audio using `--no-default-features`.
+
+## Using the engine from another project
+
+```toml
+[dependencies]
+rust_engine = { git = "https://github.com/JokiiiBoy/Rust-Engine", branch = "main" }
+```
 
 ## Writing a game
 
@@ -80,9 +91,14 @@ Each frame the engine: ticks `Time` → calls `Game::update` → steps `Physics`
 ```
 src/
 ├── app.rs          winit event loop, Game trait, Context, window/surface management
+├── collision.rs    convex brushes, swept-box traces
+├── ui.rs           2D overlay (rects + bitmap text)
+├── audio.rs        sound playback with 3D panning
+├── net.rs          UDP messaging with lag simulation
 ├── renderer/
 │   ├── mod.rs      wgpu device, pipelines, instancing, shadow + main + sky passes, readback
-│   └── shader.wgsl PBR, shadows, point lights, sky, tonemapping
+│   ├── shader.wgsl PBR, shadows, point lights, sky, grid pattern, tonemapping
+│   └── ui.wgsl     overlay shader
 ├── physics.rs      rigid bodies, colliders, broadphase, impulse solver, raycasts
 ├── mesh.rs         Vertex/Mesh, primitives, OBJ loading, normal generation
 ├── components.rs   MeshRenderer, Material, PointLight, Lighting
@@ -97,10 +113,9 @@ Built-in primitives are unit sized (cube spans ±0.5, sphere radius 0.5), matchi
 ## Current limitations
 
 - Box colliders are axis-aligned (rotation is ignored) and bodies don't rotate from collisions.
-- Opaque geometry only (no transparency), no textures yet, a single shadow-casting light.
-- No audio or UI/text rendering.
+- Opaque geometry only (no transparency), no textures yet (a procedural grid pattern instead), a single shadow-casting light.
 
-Natural next steps: textures and glTF loading, oriented-box collision with angular dynamics, cascaded shadow maps, an egui debug overlay, and audio.
+Natural next steps: textures and glTF loading, oriented-box collision with angular dynamics, cascaded shadow maps.
 
 ## License
 

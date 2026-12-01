@@ -47,6 +47,7 @@ struct InstanceIn {
     @location(9) n2: vec3<f32>,
     @location(10) color: vec4<f32>,
     @location(11) material: vec4<f32>, // roughness, metallic, emissive, unlit
+    @location(12) extra: vec4<f32>,    // grid strength, grid cell size
 };
 
 struct VertexOut {
@@ -55,6 +56,7 @@ struct VertexOut {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
     @location(3) material: vec4<f32>,
+    @location(4) extra: vec4<f32>,
 };
 
 @vertex
@@ -68,6 +70,7 @@ fn vs_main(v: VertexIn, i: InstanceIn) -> VertexOut {
     out.normal = normal_matrix * v.normal;
     out.color = i.color;
     out.material = i.material;
+    out.extra = i.extra;
     return out;
 }
 
@@ -157,9 +160,34 @@ fn aces(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// World-space "prototype texture": anti-aliased grid lines plus a faint checker.
+fn grid_pattern(p: vec3<f32>, n: vec3<f32>, cell: f32) -> vec2<f32> {
+    let an = abs(n);
+    var uv = p.xy;
+    if an.x > an.y && an.x > an.z {
+        uv = p.zy;
+    } else if an.y > an.z {
+        uv = p.xz;
+    }
+    uv = uv / cell;
+    let fw = max(fwidth(uv), vec2<f32>(1e-4));
+    let g = abs(fract(uv - 0.5) - 0.5) / fw;
+    let minor = 1.0 - min(min(g.x, g.y), 1.0);
+    let uv4 = uv * 0.25;
+    let fw4 = max(fwidth(uv4), vec2<f32>(1e-4));
+    let g4 = abs(fract(uv4 - 0.5) - 0.5) / (fw4 * 1.5);
+    let major = 1.0 - min(min(g4.x, g4.y), 1.0);
+    let c = floor(uv4);
+    let checker = abs(c.x + c.y) % 2.0;
+    return vec2<f32>(max(minor * 0.45, major), checker);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let albedo = in.color.rgb;
+    // Derivatives must be taken in uniform control flow, so do this first.
+    let grid = grid_pattern(in.world_pos, in.normal, max(in.extra.y, 0.01));
+    var albedo = in.color.rgb;
+    albedo = albedo * (1.0 - in.extra.x * (grid.x * 0.45 + grid.y * 0.08));
     if in.material.w > 0.5 {
         return vec4<f32>(albedo, 1.0);
     }

@@ -15,6 +15,7 @@ pub struct Input {
     mouse_delta: Vec2,
     cursor_position: Vec2,
     scroll: f32,
+    text: String,
 }
 
 impl Input {
@@ -52,6 +53,12 @@ impl Input {
         self.scroll
     }
 
+    /// Printable text typed this frame (respects keyboard layout and shift).
+    /// Use with key presses of Backspace/Enter for text fields.
+    pub fn typed_text(&self) -> &str {
+        &self.text
+    }
+
     /// -1, 0 or 1 depending on which of two keys is held.
     pub fn axis(&self, negative: KeyCode, positive: KeyCode) -> f32 {
         (self.key_down(positive) as i32 - self.key_down(negative) as i32) as f32
@@ -82,6 +89,9 @@ impl Input {
     pub fn add_mouse_motion(&mut self, delta: Vec2) {
         self.mouse_delta += delta;
     }
+    pub fn add_text(&mut self, text: &str) {
+        self.text.extend(text.chars().filter(|c| !c.is_control()));
+    }
     pub fn set_cursor_position(&mut self, pos: Vec2) {
         self.cursor_position = pos;
     }
@@ -105,6 +115,7 @@ impl Input {
         self.buttons_released.clear();
         self.mouse_delta = Vec2::ZERO;
         self.scroll = 0.0;
+        self.text.clear();
     }
 }
 

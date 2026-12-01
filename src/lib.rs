@@ -10,6 +10,10 @@
 //!   impulse-based collision response, friction and raycasts.
 //! * **Input / Time / Camera** – keyboard & mouse state, frame timing,
 //!   perspective camera with a fly-camera controller.
+//! * **Collision** – Quake-style convex brushes with swept-box traces, the
+//!   basis for FPS character controllers.
+//! * **UI / Audio / Networking** – 2D overlay with bitmap text, panned 3D
+//!   sound playback, and serde-over-UDP messaging with lag simulation.
 //! * **Headless rendering** – render a scene straight to an image (tests,
 //!   screenshots, CI).
 //!
@@ -36,24 +40,33 @@
 //! ```
 
 pub mod app;
+pub mod audio;
 pub mod camera;
+pub mod collision;
 pub mod components;
 pub mod input;
 pub mod mesh;
+pub mod net;
 pub mod physics;
 pub mod renderer;
 pub mod time;
 pub mod transform;
+pub mod ui;
 
 pub use app::{run, Context, EngineConfig, Game};
 
 pub use glam;
+pub use bincode;
 pub use hecs;
+pub use serde;
 pub use winit;
 
 /// Everything you usually need, in one import.
 pub mod prelude {
     pub use crate::app::{run, Context, EngineConfig, Game};
+    pub use crate::audio::{Audio, Sound};
+    pub use crate::collision::{Axis, Brush, CollisionWorld, Plane, RaySegment, Trace};
+    pub use crate::ui::Ui;
     pub use crate::camera::{Camera, FlyCamera};
     pub use crate::components::{Lighting, Material, MeshRenderer, PointLight};
     pub use crate::input::{Input, KeyCode, MouseButton};

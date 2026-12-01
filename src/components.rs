@@ -14,11 +14,15 @@ pub struct Material {
     pub emissive: f32,
     /// Skip lighting entirely and output the base color.
     pub unlit: bool,
+    /// Strength (0..1) of a world-space grid pattern; great for prototyping levels.
+    pub grid: f32,
+    /// Grid cell size in world units.
+    pub grid_size: f32,
 }
 
 impl Default for Material {
     fn default() -> Self {
-        Self { base_color: Vec4::new(0.8, 0.8, 0.8, 1.0), roughness: 0.6, metallic: 0.0, emissive: 0.0, unlit: false }
+        Self { base_color: Vec4::new(0.8, 0.8, 0.8, 1.0), roughness: 0.6, metallic: 0.0, emissive: 0.0, unlit: false, grid: 0.0, grid_size: 1.0 }
     }
 }
 
@@ -42,6 +46,11 @@ impl Material {
         self.emissive = e;
         self
     }
+    pub fn with_grid(mut self, strength: f32, cell_size: f32) -> Self {
+        self.grid = strength;
+        self.grid_size = cell_size;
+        self
+    }
     pub fn unlit(mut self) -> Self {
         self.unlit = true;
         self
@@ -54,11 +63,16 @@ pub struct MeshRenderer {
     pub mesh: MeshHandle,
     pub material: Material,
     pub visible: bool,
+    pub cast_shadows: bool,
 }
 
 impl MeshRenderer {
     pub fn new(mesh: MeshHandle, material: Material) -> Self {
-        Self { mesh, material, visible: true }
+        Self { mesh, material, visible: true, cast_shadows: true }
+    }
+    pub fn without_shadows(mut self) -> Self {
+        self.cast_shadows = false;
+        self
     }
 }
 

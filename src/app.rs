@@ -1,11 +1,13 @@
 //! Window, event loop and the [`Game`] trait.
 
+use crate::audio::Audio;
 use crate::camera::Camera;
 use crate::components::Lighting;
 use crate::input::Input;
 use crate::physics::Physics;
 use crate::renderer::Renderer;
 use crate::time::Time;
+use crate::ui::Ui;
 use glam::Vec2;
 use hecs::World;
 use std::sync::Arc;
@@ -14,7 +16,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 /// Window and engine settings.
 #[derive(Debug, Clone)]
@@ -25,11 +27,12 @@ pub struct EngineConfig {
     pub vsync: bool,
     /// Show FPS and stats in the window title.
     pub show_stats: bool,
+    pub fullscreen: bool,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        Self { title: "Rust Engine".into(), width: 1280, height: 720, vsync: true, show_stats: true }
+        Self { title: "Rust Engine".into(), width: 1280, height: 720, vsync: true, show_stats: true, fullscreen: false }
     }
 }
 
@@ -49,6 +52,9 @@ pub struct Context {
     pub camera: Camera,
     pub lighting: Lighting,
     pub physics: Physics,
+    /// 2D overlay for this frame; cleared after rendering.
+    pub ui: Ui,
+    pub audio: Audio,
     window: Arc<Window>,
     cursor_grabbed: bool,
     exit: bool,
@@ -79,6 +85,22 @@ impl Context {
             let _ = self.window.set_cursor_grab(CursorGrabMode::None);
         }
         self.window.set_cursor_visible(!grabbed);
+    }
+
+    pub fn is_cursor_grabbed(&self) -> bool {
+        self.cursor_grabbed
+    }
+
+    pub fn set_fullscreen(&mut self, on: bool) {
+        self.window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.window.fullscreen().is_some()
+    }
+
+    pub fn set_title(&self, title: &str) {
+        self.window.set_title(title);
     }
 
     /// Window size in physical pixels.
@@ -119,7 +141,8 @@ impl<G: Game> App<G> {
         let window = Arc::new(event_loop.create_window(
             Window::default_attributes()
                 .with_title(&self.config.title)
-                .with_inner_size(LogicalSize::new(self.config.width, self.config.height)),
+                .with_inner_size(LogicalSize::new(self.config.width, self.config.height))
+                .with_fullscreen(self.config.fullscreen.then_some(Fullscreen::Borderless(None))),
         )?);
         let size = window.inner_size();
 
@@ -157,6 +180,8 @@ impl<G: Game> App<G> {
             camera: Camera::default(),
             lighting: Lighting::default(),
             physics: Physics::default(),
+            ui: Ui::default(),
+            audio: Audio::new(),
             window,
             cursor_grabbed: false,
             exit: false,
@@ -171,6 +196,8 @@ impl<G: Game> App<G> {
         let Some(r) = self.running.as_mut() else { return };
         let ctx = &mut r.ctx;
         ctx.time.tick();
+        let (w, h) = ctx.renderer.size();
+        ctx.ui.set_size(Vec2::new(w as f32, h as f32));
         self.game.update(ctx);
         let dt = ctx.time.delta();
         ctx.physics.update(&mut ctx.world, dt);
@@ -178,7 +205,7 @@ impl<G: Game> App<G> {
         match r.surface.get_current_texture() {
             Ok(frame) => {
                 let view = frame.texture.create_view(&Default::default());
-                ctx.renderer.render(&ctx.world, &ctx.camera, &ctx.lighting, &view);
+                ctx.renderer.render_frame(&ctx.world, &ctx.camera, &ctx.lighting, Some(&ctx.ui), &view);
                 ctx.window.pre_present_notify();
                 frame.present();
             }
@@ -203,6 +230,7 @@ impl<G: Game> App<G> {
                 s.triangles
             ));
         }
+        ctx.ui.clear();
         ctx.input.end_frame();
     }
 }
@@ -235,6 +263,11 @@ impl<G: Game> ApplicationHandler for App<G> {
                     match event.state {
                         ElementState::Pressed => input.press_key(code),
                         ElementState::Released => input.release_key(code),
+                    }
+                }
+                if event.state == ElementState::Pressed {
+                    if let Some(text) = &event.text {
+                        input.add_text(text);
                     }
                 }
             }

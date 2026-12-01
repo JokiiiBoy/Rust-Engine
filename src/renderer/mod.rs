@@ -4,6 +4,7 @@ use crate::camera::Camera;
 use crate::components::{Lighting, MeshRenderer, PointLight};
 use crate::mesh::{Mesh, Vertex};
 use crate::transform::Transform;
+use crate::ui::{Ui, UiVertex};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use hecs::World;
@@ -30,6 +31,7 @@ struct InstanceRaw {
     normal: [[f32; 3]; 3],
     color: [f32; 4],
     material: [f32; 4],
+    extra: [f32; 4],
 }
 
 #[repr(C)]
@@ -94,7 +96,13 @@ pub struct Renderer {
 
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
-    scratch: Vec<(MeshHandle, InstanceRaw)>,
+    scratch: Vec<((bool, MeshHandle), InstanceRaw)>,
+
+    ui_pipeline: wgpu::RenderPipeline,
+    ui_bind_group: wgpu::BindGroup,
+    ui_globals: wgpu::Buffer,
+    ui_buffer: wgpu::Buffer,
+    ui_capacity: usize,
 
     stats: RenderStats,
 }
@@ -214,7 +222,7 @@ impl Renderer {
         let instance_attrs = wgpu::vertex_attr_array![
             3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
             7 => Float32x3, 8 => Float32x3, 9 => Float32x3,
-            10 => Float32x4, 11 => Float32x4
+            10 => Float32x4, 11 => Float32x4, 12 => Float32x4
         ];
         let buffers = [
             wgpu::VertexBufferLayout {
@@ -326,6 +334,115 @@ impl Renderer {
             cache: None,
         });
 
+        // ---- UI overlay ----
+        let ui_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("ui.wgsl").into()),
+        });
+        let atlas = device.create_texture_with_data(
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: Some("font atlas"),
+                size: wgpu::Extent3d { width: crate::ui::ATLAS_W, height: crate::ui::ATLAS_H, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &crate::ui::build_atlas(),
+        );
+        let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("font sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let ui_globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui globals"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ui_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui layout"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let ui_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui bind group"),
+            layout: &ui_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ui_globals.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&atlas.create_view(&Default::default())),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&atlas_sampler) },
+            ],
+        });
+        let ui_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
+        let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui pipeline"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ui pipeline layout"),
+                bind_group_layouts: &[&ui_layout],
+                push_constant_ranges: &[],
+            })),
+            vertex: wgpu::VertexState {
+                module: &ui_shader,
+                entry_point: Some("vs_ui"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<UiVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &ui_attrs,
+                }],
+                compilation_options: Default::default(),
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample,
+            fragment: Some(wgpu::FragmentState {
+                module: &ui_shader,
+                entry_point: Some("fs_ui"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview: None,
+            cache: None,
+        });
+        let ui_capacity = 6 * 1024;
+        let ui_buffer = Self::create_ui_buffer(&device, ui_capacity);
+
         let instance_capacity = 1024;
         let instance_buffer = Self::create_instance_buffer(&device, instance_capacity);
         let (depth_view, msaa_view) = Self::create_targets(&device, color_format, sample_count, width, height);
@@ -350,6 +467,11 @@ impl Renderer {
             instance_buffer,
             instance_capacity,
             scratch: Vec::new(),
+            ui_pipeline,
+            ui_bind_group,
+            ui_globals,
+            ui_buffer,
+            ui_capacity,
             stats: RenderStats::default(),
         }
     }
@@ -372,6 +494,15 @@ impl Renderer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("instance buffer"),
             size: (capacity * std::mem::size_of::<InstanceRaw>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn create_ui_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui vertices"),
+            size: (capacity * std::mem::size_of::<UiVertex>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -475,6 +606,18 @@ impl Renderer {
 
     /// Render every entity with a [`Transform`] and [`MeshRenderer`] into `target`.
     pub fn render(&mut self, world: &World, camera: &Camera, lighting: &Lighting, target: &wgpu::TextureView) {
+        self.render_frame(world, camera, lighting, None, target);
+    }
+
+    /// Render the world, then the 2D overlay in `ui` on top.
+    pub fn render_frame(
+        &mut self,
+        world: &World,
+        camera: &Camera,
+        lighting: &Lighting,
+        ui: Option<&Ui>,
+        target: &wgpu::TextureView,
+    ) {
         // ---- collect instances, batched by mesh ----
         self.scratch.clear();
         for (_, (t, r)) in world.query::<(&Transform, &MeshRenderer)>().iter() {
@@ -483,16 +626,17 @@ impl Renderer {
             }
             let m = &r.material;
             self.scratch.push((
-                r.mesh,
+                (!r.cast_shadows, r.mesh),
                 InstanceRaw {
                     model: t.matrix().to_cols_array_2d(),
                     normal: t.normal_matrix().to_cols_array_2d(),
                     color: m.base_color.into(),
                     material: [m.roughness, m.metallic, m.emissive, m.unlit as u32 as f32],
+                    extra: [m.grid, m.grid_size, 0.0, 0.0],
                 },
             ));
         }
-        self.scratch.sort_unstable_by_key(|(mesh, _)| *mesh);
+        self.scratch.sort_unstable_by_key(|(key, _)| *key);
 
         if self.scratch.len() > self.instance_capacity {
             self.instance_capacity = self.scratch.len().next_power_of_two();
@@ -502,12 +646,25 @@ impl Renderer {
         if !raw.is_empty() {
             self.queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&raw));
         }
-        let mut batches: Vec<(MeshHandle, std::ops::Range<u32>)> = Vec::new();
-        for (i, (mesh, _)) in self.scratch.iter().enumerate() {
+        // Batches of (no_shadow, mesh); shadow casters sort first.
+        let mut batches: Vec<((bool, MeshHandle), std::ops::Range<u32>)> = Vec::new();
+        for (i, (key, _)) in self.scratch.iter().enumerate() {
             match batches.last_mut() {
-                Some((m, range)) if m == mesh => range.end = i as u32 + 1,
-                _ => batches.push((*mesh, i as u32..i as u32 + 1)),
+                Some((k, range)) if k == key => range.end = i as u32 + 1,
+                _ => batches.push((*key, i as u32..i as u32 + 1)),
             }
+        }
+
+        // UI vertices
+        let ui_count = ui.map_or(0, |u| u.vertices.len());
+        if let Some(ui) = ui.filter(|u| !u.vertices.is_empty()) {
+            if ui_count > self.ui_capacity {
+                self.ui_capacity = ui_count.next_power_of_two();
+                self.ui_buffer = Self::create_ui_buffer(&self.device, self.ui_capacity);
+            }
+            self.queue.write_buffer(&self.ui_buffer, 0, bytemuck::cast_slice(&ui.vertices));
+            let globals = [self.size.0 as f32, self.size.1 as f32, 0.0, 0.0];
+            self.queue.write_buffer(&self.ui_globals, 0, bytemuck::cast_slice(&globals));
         }
 
         // ---- uniforms ----
@@ -563,7 +720,10 @@ impl Renderer {
                 pass.set_pipeline(&self.shadow_pipeline);
                 pass.set_bind_group(0, &self.shadow_bind_group, &[]);
                 pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-                for (mesh, range) in &batches {
+                for ((no_shadow, mesh), range) in &batches {
+                    if *no_shadow {
+                        continue;
+                    }
                     let m = &self.meshes[mesh.0 as usize];
                     pass.set_vertex_buffer(0, m.vertices.slice(..));
                     pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -600,7 +760,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.main_bind_group, &[]);
             pass.set_pipeline(&self.main_pipeline);
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            for (mesh, range) in &batches {
+            for ((_, mesh), range) in &batches {
                 let m = &self.meshes[mesh.0 as usize];
                 pass.set_vertex_buffer(0, m.vertices.slice(..));
                 pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -612,6 +772,14 @@ impl Renderer {
             pass.set_pipeline(&self.sky_pipeline);
             pass.draw(0..3, 0..1);
             stats.draw_calls += 1;
+
+            if ui_count > 0 {
+                pass.set_pipeline(&self.ui_pipeline);
+                pass.set_bind_group(0, &self.ui_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.ui_buffer.slice(..));
+                pass.draw(0..ui_count as u32, 0..1);
+                stats.draw_calls += 1;
+            }
         }
 
         self.queue.submit([encoder.finish()]);
@@ -620,6 +788,17 @@ impl Renderer {
 
     /// Render offscreen at the renderer's current size and read back the pixels.
     pub fn render_to_image(&mut self, world: &World, camera: &Camera, lighting: &Lighting) -> image::RgbaImage {
+        self.render_to_image_with_ui(world, camera, lighting, None)
+    }
+
+    /// Like [`Renderer::render_to_image`], with a 2D overlay.
+    pub fn render_to_image_with_ui(
+        &mut self,
+        world: &World,
+        camera: &Camera,
+        lighting: &Lighting,
+        ui: Option<&Ui>,
+    ) -> image::RgbaImage {
         let (width, height) = self.size;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen target"),
@@ -631,7 +810,7 @@ impl Renderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        self.render(world, camera, lighting, &texture.create_view(&Default::default()));
+        self.render_frame(world, camera, lighting, ui, &texture.create_view(&Default::default()));
 
         let unpadded = width * 4;
         let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
