@@ -44,3 +44,74 @@ fn vertex_colors_tint_the_material() {
     let px = renderer.render_to_image(&world, &camera, &Lighting::default()).get_pixel(32, 32).0;
     assert!(px[1] > 240 && px[0] < 10 && px[2] < 10, "{px:?}");
 }
+
+/// 2x2 checker texture: red/blue.
+fn checker() -> Vec<u8> {
+    let mut px = Vec::new();
+    for y in 0..2 {
+        for x in 0..2 {
+            px.extend_from_slice(if (x + y) % 2 == 0 { &[255, 0, 0, 255] } else { &[0, 0, 255, 255] });
+        }
+    }
+    px
+}
+
+#[test]
+fn textures_map_by_uv_and_world_position() {
+    let config = RendererConfig { pixel_art_textures: true, msaa: false, texture_size: 8, ..Default::default() };
+    let Ok(mut renderer) = Renderer::new_headless_with_config(64, 64, config) else { return };
+    let tex = renderer.add_texture(&checker(), 2, 2).unwrap();
+    let plane = renderer.add_mesh(&Mesh::plane(2.0));
+    let mut world = World::new();
+    // World-projected: 1 m tiles, so a 2 m plane shows 2x2 checker cells.
+    world.spawn((Transform::IDENTITY, MeshRenderer::new(plane, Material::color(1.0, 1.0, 1.0).unlit().with_world_texture(tex, 2.0))));
+    let mut camera = Camera { position: Vec3::new(0.0, 2.0, 0.0001), ..Default::default() };
+    camera.look_at(Vec3::ZERO);
+    let img = renderer.render_to_image(&world, &camera, &Lighting::default());
+    let a = img.get_pixel(24, 24).0;
+    let b = img.get_pixel(40, 24).0;
+    assert!(a != b, "expected two different checker cells, got {a:?} and {b:?}");
+    for p in [a, b] {
+        assert!((p[0] > 200 && p[2] < 50) || (p[2] > 200 && p[0] < 50), "{p:?}");
+    }
+}
+
+#[test]
+fn post_processing_pixelates_and_quantizes() {
+    let Ok(mut renderer) = Renderer::new_headless(128, 96) else { return };
+    let sphere = renderer.add_mesh(&Mesh::sphere(24, 12));
+    let mut world = World::new();
+    world.spawn((Transform::IDENTITY, MeshRenderer::new(sphere, Material::color(0.8, 0.5, 0.3))));
+    let mut camera = Camera { position: Vec3::new(0.0, 0.5, 2.0), ..Default::default() };
+    camera.look_at(Vec3::ZERO);
+    let smooth = renderer.render_to_image(&world, &camera, &Lighting::default());
+    renderer.post = PostSettings { pixel_size: 4, color_levels: 8, dither: 1.0, ..Default::default() };
+    let retro = renderer.render_to_image(&world, &camera, &Lighting::default());
+    let distinct = |img: &image::RgbaImage| {
+        let mut set = std::collections::HashSet::new();
+        for p in img.pixels() {
+            set.insert(p.0);
+        }
+        set.len()
+    };
+    assert!(distinct(&retro) < distinct(&smooth) / 2, "{} vs {}", distinct(&retro), distinct(&smooth));
+    // Chunky pixels: each 4x4 block is a single color.
+    for by in 0..24 {
+        for bx in 0..32 {
+            let c = retro.get_pixel(bx * 4, by * 4).0;
+            assert_eq!(c, retro.get_pixel(bx * 4 + 3, by * 4 + 3).0, "block {bx},{by} not uniform");
+        }
+    }
+}
+
+#[test]
+fn fog_tints_distant_geometry() {
+    let Ok(mut renderer) = Renderer::new_headless(32, 32) else { return };
+    let cube = renderer.add_mesh(&Mesh::cube());
+    let mut world = World::new();
+    world.spawn((Transform::from_xyz(0.0, 0.0, -40.0).with_uniform_scale(10.0), MeshRenderer::new(cube, Material::color(0.0, 0.0, 0.0).unlit())));
+    let camera = Camera::default();
+    let fog = Lighting { fog_color: Vec3::new(1.0, 0.0, 1.0), fog_density: 0.05, ..Default::default() };
+    let px = renderer.render_to_image(&world, &camera, &fog).get_pixel(16, 16).0;
+    assert!(px[0] > 150 && px[2] > 150 && px[1] < 60, "{px:?}");
+}

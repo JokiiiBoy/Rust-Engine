@@ -13,6 +13,8 @@ A small, modular 3D game engine written in Rust. Free to use for any game (MIT l
 | **Physics** | Fixed 120 Hz timestep, sphere and box colliders, sort-and-sweep broadphase, sequential-impulse solver with restitution and friction, positional correction (stable stacks), raycasts, contact reporting. Dynamic, static and kinematic bodies. |
 | **Meshes** | Cube, sphere, cylinder, plane and tapered-box primitives, arbitrary convex polygons, Wavefront OBJ loading, and per-vertex colors: build detailed multi-colored models from transformed primitives with `Mesh::append` / `add_box`, rendered in one draw call. |
 | **Camera / Input / Time** | Perspective camera, WASD + mouse fly-camera, screen-to-world rays, keyboard & mouse state (`down` / `pressed` / `released`), typed text for text fields, frame timing and FPS. |
+| **Textures** | Texture array with generated mipmaps; per-material textures mapped by mesh UVs or projected in world space (for level geometry), smooth or pixel-art (nearest) filtering. |
+| **Retro look** | Optional low-resolution rendering with chunky upscaling, color quantization with ordered dithering, vignette and scanlines (`renderer.post`), distance fog, hard or soft shadows, MSAA on/off. |
 | **Collision** | Quake-style convex brushes (boxes, ramps, surf ridges, any plane set) with swept-box traces (the basis for FPS character controllers), ray segments through solids (bullet penetration) and brush→mesh generation. |
 | **UI** | Immediate-mode 2D overlay: rectangles and 8×8 bitmap text, drawn on top of the 3D scene. |
 | **Audio** | Fire-and-forget sound playback with distance attenuation and stereo panning (default `audio` feature; ALSA on Linux). |
@@ -30,6 +32,22 @@ cargo test                                 # unit + GPU integration tests
 **Demo controls:** hold right mouse + move to look · WASD fly · Space/E up · Q/Ctrl down · Shift sprint · scroll changes speed · **left click** shoots a ball · **F** drops a crate where you look · **R** resets · **P** pauses physics · **L** toggles shadows · **Esc** quits.
 
 On Linux you need `pkg-config`, `libasound2-dev` (audio), `libxkbcommon-x11-0` (X11 or Wayland) and a Vulkan or GL driver (`mesa-vulkan-drivers`). Build without audio using `--no-default-features`.
+
+## Old-school rendering
+
+```rust
+// When creating the window:
+let config = EngineConfig {
+    renderer: RendererConfig { msaa: false, pixel_art_textures: true, shadow_map_size: 1024, ..Default::default() },
+    ..Default::default()
+};
+// At any time:
+ctx.renderer.post = PostSettings { pixel_size: 3, color_levels: 24, dither: 0.6, vignette: 0.3, scanlines: 0.0 };
+ctx.lighting.fog_density = 0.012;
+ctx.lighting.soft_shadows = false;
+let brick = ctx.renderer.add_texture(&rgba_pixels, 64, 64).unwrap();
+let wall = Material::color(1.0, 1.0, 1.0).with_world_texture(brick, 2.0);
+```
 
 ## Using the engine from another project
 

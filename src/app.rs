@@ -28,11 +28,12 @@ pub struct EngineConfig {
     /// Show FPS and stats in the window title.
     pub show_stats: bool,
     pub fullscreen: bool,
+    pub renderer: crate::renderer::RendererConfig,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        Self { title: "Rust Engine".into(), width: 1280, height: 720, vsync: true, show_stats: true, fullscreen: false }
+        Self { title: "Rust Engine".into(), width: 1280, height: 720, vsync: true, show_stats: true, fullscreen: false, renderer: Default::default() }
     }
 }
 
@@ -171,7 +172,15 @@ impl<G: Game> App<G> {
         };
         surface.configure(&device, &surface_config);
 
-        let renderer = Renderer::new(&adapter, device, queue, format, surface_config.width, surface_config.height);
+        let renderer = Renderer::with_config(
+            &adapter,
+            device,
+            queue,
+            format,
+            surface_config.width,
+            surface_config.height,
+            self.config.renderer,
+        );
         let mut ctx = Context {
             world: World::new(),
             renderer,

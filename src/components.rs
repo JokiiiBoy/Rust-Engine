@@ -1,4 +1,15 @@
-use crate::renderer::MeshHandle;
+use crate::renderer::{MeshHandle, TextureHandle};
+
+/// How a material's texture is mapped onto a mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextureMapping {
+    /// Use the mesh's UVs (multiplied by `texture_scale`).
+    #[default]
+    Mesh,
+    /// Project in world space along the dominant axis, repeating every
+    /// `texture_scale` meters. Ideal for level geometry.
+    World,
+}
 use glam::{Vec3, Vec4};
 
 /// Surface appearance, using a metallic/roughness PBR model.
@@ -18,11 +29,23 @@ pub struct Material {
     pub grid: f32,
     /// Grid cell size in world units.
     pub grid_size: f32,
+    /// Texture multiplied with the base color (see [`crate::renderer::Renderer::add_texture`]).
+    pub texture: Option<TextureHandle>,
+    pub texture_mapping: TextureMapping,
+    /// UV multiplier (mesh mapping) or tile size in meters (world mapping).
+    pub texture_scale: f32,
 }
 
 impl Default for Material {
     fn default() -> Self {
-        Self { base_color: Vec4::new(0.8, 0.8, 0.8, 1.0), roughness: 0.6, metallic: 0.0, emissive: 0.0, unlit: false, grid: 0.0, grid_size: 1.0 }
+        Self { base_color: Vec4::new(0.8, 0.8, 0.8, 1.0), roughness: 0.6, metallic: 0.0, emissive: 0.0,
+            unlit: false,
+            grid: 0.0,
+            grid_size: 1.0,
+            texture: None,
+            texture_mapping: TextureMapping::Mesh,
+            texture_scale: 1.0,
+        }
     }
 }
 
@@ -49,6 +72,19 @@ impl Material {
     pub fn with_grid(mut self, strength: f32, cell_size: f32) -> Self {
         self.grid = strength;
         self.grid_size = cell_size;
+        self
+    }
+    /// Texture using the mesh's UVs.
+    pub fn with_texture(mut self, texture: TextureHandle) -> Self {
+        self.texture = Some(texture);
+        self.texture_mapping = TextureMapping::Mesh;
+        self
+    }
+    /// Texture projected in world space, repeating every `tile_size` meters.
+    pub fn with_world_texture(mut self, texture: TextureHandle, tile_size: f32) -> Self {
+        self.texture = Some(texture);
+        self.texture_mapping = TextureMapping::World;
+        self.texture_scale = tile_size;
         self
     }
     pub fn unlit(mut self) -> Self {
@@ -108,6 +144,11 @@ pub struct Lighting {
     /// Half-size in world units of the area covered by the shadow map.
     pub shadow_extent: f32,
     pub shadows: bool,
+    /// Smooth (filtered) shadow edges; off gives hard pixelated edges.
+    pub soft_shadows: bool,
+    /// Distance fog color (linear RGB) and density (0 = no fog).
+    pub fog_color: Vec3,
+    pub fog_density: f32,
 }
 
 impl Default for Lighting {
@@ -123,6 +164,9 @@ impl Default for Lighting {
             sky_horizon: Vec3::new(0.7, 0.8, 0.92),
             shadow_extent: 30.0,
             shadows: true,
+            soft_shadows: true,
+            fog_color: Vec3::new(0.7, 0.8, 0.92),
+            fog_density: 0.0,
         }
     }
 }

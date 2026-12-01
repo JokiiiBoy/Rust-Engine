@@ -22,13 +22,16 @@ struct Lights {
     ambient_ground: vec4<f32>,
     sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>,
-    counts: vec4<u32>,        // x = point light count
+    fog: vec4<f32>,           // rgb = color, w = density (0 = off)
+    counts: vec4<u32>,        // x = point light count, y = soft shadows
     points: array<PointLight, 16>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<uniform> lights: Lights;
 @group(0) @binding(2) var shadow_map: texture_depth_2d;
+@group(0) @binding(4) var textures: texture_2d_array<f32>;
+@group(0) @binding(5) var texture_sampler: sampler;
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
 
 struct VertexIn {
@@ -58,6 +61,7 @@ struct VertexOut {
     @location(2) color: vec4<f32>,
     @location(3) material: vec4<f32>,
     @location(4) extra: vec4<f32>,
+    @location(5) uv: vec2<f32>,
 };
 
 @vertex
@@ -72,6 +76,7 @@ fn vs_main(v: VertexIn, i: InstanceIn) -> VertexOut {
     out.color = i.color * v.color;
     out.material = i.material;
     out.extra = i.extra;
+    out.uv = v.uv;
     return out;
 }
 
@@ -130,14 +135,25 @@ fn sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0 {
         return 1.0;
     }
+    let bias = ndc.z - 0.0015;
+    if lights.counts.y == 0u {
+        // Hard, pixel-edged shadows (old-school look).
+        return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, bias);
+    }
     let texel = 1.0 / f32(textureDimensions(shadow_map).x);
     var sum = 0.0;
     for (var x = -1; x <= 1; x++) {
         for (var y = -1; y <= 1; y++) {
-            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * texel, ndc.z - 0.0015);
+            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * texel, bias);
         }
     }
     return sum / 9.0;
+}
+
+// Exponential-squared distance fog.
+fn fog_factor(dist: f32) -> f32 {
+    let d = dist * lights.fog.w;
+    return 1.0 - exp(-d * d);
 }
 
 fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
@@ -187,10 +203,24 @@ fn grid_pattern(p: vec3<f32>, n: vec3<f32>, cell: f32) -> vec2<f32> {
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Derivatives must be taken in uniform control flow, so do this first.
     let grid = grid_pattern(in.world_pos, in.normal, max(in.extra.y, 0.01));
-    var albedo = in.color.rgb;
+    // Texture: extra.z = layer (0 = plain white), extra.w = scale; positive
+    // scale projects in world space (tile size in meters, for level geometry),
+    // negative uses the mesh UVs times |scale|.
+    let an = abs(in.normal);
+    var wuv = vec2<f32>(in.world_pos.x, -in.world_pos.y);
+    if an.x > an.y && an.x > an.z {
+        wuv = vec2<f32>(in.world_pos.z, -in.world_pos.y);
+    } else if an.y > an.z {
+        wuv = in.world_pos.xz;
+    }
+    let scale = in.extra.w;
+    let tex_uv = select(in.uv * abs(scale), wuv / max(scale, 1e-3), scale > 0.0);
+    let texel = textureSample(textures, texture_sampler, tex_uv, i32(in.extra.z + 0.5));
+    var albedo = in.color.rgb * texel.rgb;
     albedo = albedo * (1.0 - in.extra.x * (grid.x * 0.45 + grid.y * 0.08));
+    let fog_amount = fog_factor(distance(camera.position.xyz, in.world_pos));
     if in.material.w > 0.5 {
-        return vec4<f32>(albedo, 1.0);
+        return vec4<f32>(mix(albedo, lights.fog.rgb, fog_amount), 1.0);
     }
     let n = normalize(in.normal);
     let v = normalize(camera.position.xyz - in.world_pos);
@@ -226,7 +256,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     color += kd * hemi * albedo * lights.ambient_sky.w + f_amb * env;
     color += albedo * in.material.z;
 
-    return vec4<f32>(aces(color), 1.0);
+    return vec4<f32>(mix(aces(color), lights.fog.rgb, fog_amount), 1.0);
 }
 
 // ---- Sky: fullscreen triangle drawn at the far plane ----
@@ -253,5 +283,8 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     var color = sky_color(dir);
     let sun = max(dot(dir, -normalize(lights.sun_direction.xyz)), 0.0);
     color += lights.sun_color.rgb * (pow(sun, 1500.0) * 4.0 + pow(sun, 12.0) * 0.08);
-    return vec4<f32>(min(color, vec3<f32>(1.0)), 1.0);
+    // Haze the horizon into the fog color.
+    let haze = pow(1.0 - abs(dir.y), 6.0) * min(lights.fog.w * 40.0, 1.0);
+    color = mix(min(color, vec3<f32>(1.0)), lights.fog.rgb, haze);
+    return vec4<f32>(color, 1.0);
 }
