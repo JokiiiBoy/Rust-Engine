@@ -5,11 +5,13 @@
 struct Post {
     params: vec4<f32>, // x = color levels (0 = off), y = dither, z = vignette, w = scanlines
     size: vec4<f32>,   // xy = scene size in pixels, zw = output size
+    flags: vec4<f32>,  // x = palette on
 };
 
 @group(0) @binding(0) var<uniform> post: Post;
 @group(0) @binding(1) var scene: texture_2d<f32>;
 @group(0) @binding(2) var scene_sampler: sampler;
+@group(0) @binding(3) var palette_lut: texture_3d<f32>;
 
 struct Out {
     @builtin(position) clip: vec4<f32>,
@@ -45,11 +47,15 @@ fn fs_post(in: Out) -> @location(0) vec4<f32> {
     let lin = textureSample(scene, scene_sampler, in.uv).rgb;
     var c = to_srgb(clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0)));
     let levels = post.params.x;
+    let px = vec2<i32>(floor(in.uv * post.size.xy));
+    let threshold = BAYER[(px.y & 3) * 4 + (px.x & 3)] / 16.0 - 0.5;
     if levels > 1.0 {
-        let px = vec2<i32>(floor(in.uv * post.size.xy));
-        let threshold = BAYER[(px.y & 3) * 4 + (px.x & 3)] / 16.0 - 0.5;
         c = floor(c * (levels - 1.0) + 0.5 + threshold * post.params.y) / (levels - 1.0);
     }
+    // Snap to the palette through a 32^3 lookup table.
+    let dithered = clamp(c + threshold * post.params.y / 16.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    let snapped = textureSampleLevel(palette_lut, scene_sampler, dithered, 0.0).rgb;
+    c = select(c, snapped, post.flags.x > 0.5);
     let d = (in.uv - 0.5) * 1.5;
     c *= 1.0 - post.params.z * dot(d, d);
     if post.params.w > 0.0 {

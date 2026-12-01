@@ -115,3 +115,35 @@ fn fog_tints_distant_geometry() {
     let px = renderer.render_to_image(&world, &camera, &fog).get_pixel(16, 16).0;
     assert!(px[0] > 150 && px[2] > 150 && px[1] < 60, "{px:?}");
 }
+
+#[test]
+fn palette_mode_only_outputs_palette_colors() {
+    let Ok(mut renderer) = Renderer::new_headless(96, 64) else { return };
+    let sphere = renderer.add_mesh(&Mesh::sphere(24, 12));
+    let mut world = World::new();
+    world.spawn((Transform::IDENTITY, MeshRenderer::new(sphere, Material::color(0.8, 0.5, 0.3))));
+    let mut camera = Camera { position: Vec3::new(0.0, 0.5, 2.0), ..Default::default() };
+    camera.look_at(Vec3::ZERO);
+    let palette: Vec<[u8; 3]> = vec![[0, 0, 0], [255, 255, 255], [200, 100, 50], [90, 120, 200], [40, 30, 20]];
+    renderer.set_palette(&palette);
+    renderer.post = PostSettings { palette: true, ..Default::default() };
+    let img = renderer.render_to_image(&world, &camera, &Lighting::default());
+    for p in img.pixels() {
+        let c = [p.0[0], p.0[1], p.0[2]];
+        // Allow +-2 for sRGB round trips.
+        assert!(palette.iter().any(|q| (0..3).all(|i| (q[i] as i32 - c[i] as i32).abs() <= 2)), "{c:?} not in palette");
+    }
+}
+
+#[test]
+fn textured_sky_draws_clouds() {
+    let Ok(mut renderer) = Renderer::new_headless(32, 32) else { return };
+    let red = vec![255u8, 0, 0, 255].repeat(16);
+    let tex = renderer.add_texture(&red, 4, 4).unwrap();
+    let world = World::new();
+    let mut camera = Camera::default();
+    camera.pitch = 0.6;
+    let sky = Lighting { sky_texture: Some(tex), ..Default::default() };
+    let px = renderer.render_to_image(&world, &camera, &sky).get_pixel(16, 8).0;
+    assert!(px[0] > 120 && px[1] < 40 && px[2] < 40, "{px:?}");
+}

@@ -12,7 +12,7 @@ struct PointLight {
     color: vec4<f32>,    // rgb * intensity
 };
 
-const MAX_POINT_LIGHTS: u32 = 16u;
+const MAX_POINT_LIGHTS: u32 = 32u;
 
 struct Lights {
     light_view_proj: mat4x4<f32>,
@@ -23,8 +23,9 @@ struct Lights {
     sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>,
     fog: vec4<f32>,           // rgb = color, w = density (0 = off)
+    sky: vec4<f32>,           // x = cloud texture layer (0 = none), y = scroll speed, z = time, w = scale
     counts: vec4<u32>,        // x = point light count, y = soft shadows
-    points: array<PointLight, 16>,
+    points: array<PointLight, 32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -281,8 +282,17 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let far = camera.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
     let dir = normalize(far.xyz / far.w - camera.position.xyz);
     var color = sky_color(dir);
+    // Optional two-layer scrolling cloud texture (Quake-style sky dome).
+    let flat_uv = dir.xz / (abs(dir.y) + 0.3);
+    let t = lights.sky.z * lights.sky.y;
+    let layer = i32(lights.sky.x + 0.5);
+    let back = textureSample(textures, texture_sampler, flat_uv * lights.sky.w + vec2<f32>(t, t * 0.6), layer).rgb;
+    let front = textureSample(textures, texture_sampler, flat_uv * lights.sky.w * 1.8 + vec2<f32>(t * 2.1, t * 1.4), layer).rgb;
+    let lum = dot(front, vec3<f32>(0.3, 0.5, 0.2));
+    let clouds = mix(back * 0.6, front, smoothstep(0.3, 0.55, lum));
+    color = select(color, clouds, layer > 0);
     let sun = max(dot(dir, -normalize(lights.sun_direction.xyz)), 0.0);
-    color += lights.sun_color.rgb * (pow(sun, 1500.0) * 4.0 + pow(sun, 12.0) * 0.08);
+    color += lights.sun_color.rgb * (pow(sun, 1500.0) * 4.0 + pow(sun, 12.0) * 0.08) * select(1.0, 0.0, layer > 0);
     // Haze the horizon into the fog color.
     let haze = pow(1.0 - abs(dir.y), 6.0) * min(lights.fog.w * 40.0, 1.0);
     color = mix(min(color, vec3<f32>(1.0)), lights.fog.rgb, haze);

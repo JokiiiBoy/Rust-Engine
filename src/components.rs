@@ -149,6 +149,12 @@ pub struct Lighting {
     /// Distance fog color (linear RGB) and density (0 = no fog).
     pub fog_color: Vec3,
     pub fog_density: f32,
+    /// Scrolling cloud texture for the sky (two parallax layers).
+    pub sky_texture: Option<TextureHandle>,
+    /// Cloud scroll speed (texture repeats per second).
+    pub sky_scroll: f32,
+    /// Cloud texture repeats across the sky.
+    pub sky_scale: f32,
 }
 
 impl Default for Lighting {
@@ -167,6 +173,9 @@ impl Default for Lighting {
             soft_shadows: true,
             fog_color: Vec3::new(0.7, 0.8, 0.92),
             fog_density: 0.0,
+            sky_texture: None,
+            sky_scroll: 0.02,
+            sky_scale: 0.5,
         }
     }
 }

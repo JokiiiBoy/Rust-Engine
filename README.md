@@ -8,13 +8,13 @@ A small, modular 3D game engine written in Rust. Free to use for any game (MIT l
 
 | Area | What you get |
 |---|---|
-| **Rendering** | [wgpu](https://wgpu.rs) forward renderer (Vulkan / Metal / DX12 / GL). Metallic-roughness PBR (GGX), directional sun with 2048² PCF shadow map (texel-snapped, so no shimmering), up to 16 point lights, hemispheric ambient + sky reflections, 4× MSAA, ACES tonemapping, procedural sky with sun disc. Automatic GPU instancing: one draw call per mesh. |
+| **Rendering** | [wgpu](https://wgpu.rs) forward renderer (Vulkan / Metal / DX12 / GL). Metallic-roughness PBR (GGX), directional sun with 2048² PCF shadow map (texel-snapped, so no shimmering), up to 32 point lights, hemispheric ambient + sky reflections, 4× MSAA, ACES tonemapping, procedural sky with sun disc. Up to 32 point lights (the most relevant ones near the camera are picked automatically). Automatic GPU instancing: one draw call per mesh. |
 | **ECS** | Entities & components via [hecs](https://github.com/Ralith/hecs). Any Rust struct can be a component. |
 | **Physics** | Fixed 120 Hz timestep, sphere and box colliders, sort-and-sweep broadphase, sequential-impulse solver with restitution and friction, positional correction (stable stacks), raycasts, contact reporting. Dynamic, static and kinematic bodies. |
 | **Meshes** | Cube, sphere, cylinder, plane and tapered-box primitives, arbitrary convex polygons, Wavefront OBJ loading, and per-vertex colors: build detailed multi-colored models from transformed primitives with `Mesh::append` / `add_box`, rendered in one draw call. |
 | **Camera / Input / Time** | Perspective camera, WASD + mouse fly-camera, screen-to-world rays, keyboard & mouse state (`down` / `pressed` / `released`), typed text for text fields, frame timing and FPS. |
 | **Textures** | Texture array with generated mipmaps; per-material textures mapped by mesh UVs or projected in world space (for level geometry), smooth or pixel-art (nearest) filtering. |
-| **Retro look** | Optional low-resolution rendering with chunky upscaling, color quantization with ordered dithering, vignette and scanlines (`renderer.post`), distance fog, hard or soft shadows, MSAA on/off. |
+| **Retro look** | Optional low-resolution rendering with chunky upscaling, color quantization with ordered dithering, snapping to a custom palette (e.g. 256 colors) via a 3D lookup table, vignette and scanlines (`renderer.post`), scrolling two-layer cloud skies, distance fog, hard or soft shadows, MSAA on/off. |
 | **Collision** | Quake-style convex brushes (boxes, ramps, surf ridges, any plane set) with swept-box traces (the basis for FPS character controllers), ray segments through solids (bullet penetration) and brush→mesh generation. |
 | **UI** | Immediate-mode 2D overlay: rectangles and 8×8 bitmap text, drawn on top of the 3D scene. |
 | **Audio** | Fire-and-forget sound playback with distance attenuation and stereo panning (default `audio` feature; ALSA on Linux). |
@@ -45,6 +45,8 @@ let config = EngineConfig {
 ctx.renderer.post = PostSettings { pixel_size: 3, color_levels: 24, dither: 0.6, vignette: 0.3, scanlines: 0.0 };
 ctx.lighting.fog_density = 0.012;
 ctx.lighting.soft_shadows = false;
+ctx.renderer.set_palette(&my_256_colors);          // then PostSettings { palette: true, .. }
+ctx.lighting.sky_texture = Some(cloud_texture);   // scrolling cloud sky
 let brick = ctx.renderer.add_texture(&rgba_pixels, 64, 64).unwrap();
 let wall = Material::color(1.0, 1.0, 1.0).with_world_texture(brick, 2.0);
 ```

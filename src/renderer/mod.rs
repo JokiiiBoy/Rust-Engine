@@ -49,18 +49,38 @@ pub struct PostSettings {
     pub vignette: f32,
     /// CRT-style scanline darkening, 0..1.
     pub scanlines: f32,
+    /// Snap every pixel to the palette set with [`Renderer::set_palette`]
+    /// (e.g. a 256-color palette for a classic 90s look).
+    pub palette: bool,
 }
 
 impl Default for PostSettings {
     fn default() -> Self {
-        Self { pixel_size: 1, color_levels: 0, dither: 0.0, vignette: 0.0, scanlines: 0.0 }
+        Self { pixel_size: 1, color_levels: 0, dither: 0.0, vignette: 0.0, scanlines: 0.0, palette: false }
     }
 }
 
 impl PostSettings {
     pub fn is_active(&self) -> bool {
-        self.pixel_size > 1 || self.color_levels > 1 || self.vignette > 0.0 || self.scanlines > 0.0
+        self.pixel_size > 1 || self.color_levels > 1 || self.vignette > 0.0 || self.scanlines > 0.0 || self.palette
     }
+}
+
+/// Resolution of the palette lookup table per channel.
+const LUT_SIZE: u32 = 32;
+
+fn identity_lut() -> Vec<u8> {
+    let n = LUT_SIZE as usize;
+    let mut v = Vec::with_capacity(n * n * n * 4);
+    for b in 0..n {
+        for g in 0..n {
+            for r in 0..n {
+                let f = |x: usize| ((x as f32 + 0.5) / n as f32 * 255.0) as u8;
+                v.extend_from_slice(&[f(r), f(g), f(b), 255]);
+            }
+        }
+    }
+    v
 }
 
 /// Handle to a texture uploaded with [`Renderer::add_texture`].
@@ -74,7 +94,7 @@ struct PostTargets {
     msaa_view: Option<wgpu::TextureView>,
     bind_group: wgpu::BindGroup,
 }
-pub const MAX_POINT_LIGHTS: usize = 16;
+pub const MAX_POINT_LIGHTS: usize = 32;
 
 /// Handle to a mesh uploaded with [`Renderer::add_mesh`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -122,6 +142,7 @@ struct LightsUniform {
     sky_zenith: [f32; 4],
     sky_horizon: [f32; 4],
     fog: [f32; 4],
+    sky: [f32; 4],
     counts: [u32; 4],
     points: [PointLightRaw; MAX_POINT_LIGHTS],
 }
@@ -179,6 +200,9 @@ pub struct Renderer {
     post_uniform: wgpu::Buffer,
     post_sampler: wgpu::Sampler,
     post_targets: Option<PostTargets>,
+    palette_lut: wgpu::Texture,
+    palette_view: wgpu::TextureView,
+    start: std::time::Instant,
 
     stats: RenderStats,
 }
@@ -611,8 +635,29 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
+        let palette_lut = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("palette lut"),
+            size: wgpu::Extent3d { width: LUT_SIZE, height: LUT_SIZE, depth_or_array_layers: LUT_SIZE },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let palette_view = palette_lut.create_view(&Default::default());
         let post_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("post pipeline"),
             layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -635,7 +680,7 @@ impl Renderer {
         });
         let post_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("post uniform"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -688,8 +733,12 @@ impl Renderer {
             post_uniform,
             post_sampler,
             post_targets: None,
+            palette_lut,
+            palette_view,
+            start: std::time::Instant::now(),
             stats: RenderStats::default(),
         };
+        renderer.write_lut(&identity_lut());
         // Layer 0: plain white, used by untextured materials.
         let white = vec![255u8; (texture_size * texture_size * 4) as usize];
         renderer.add_texture(&white, texture_size, texture_size);
@@ -866,6 +915,41 @@ impl Renderer {
         Some(TextureHandle(layer))
     }
 
+    /// Set the color palette used when [`PostSettings::palette`] is on. Every
+    /// pixel snaps to the closest palette color (sRGB, up to any size).
+    pub fn set_palette(&mut self, colors: &[[u8; 3]]) {
+        if colors.is_empty() {
+            return;
+        }
+        let n = LUT_SIZE as usize;
+        let mut lut = Vec::with_capacity(n * n * n * 4);
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    let c = [r, g, b].map(|v| ((v as f32 + 0.5) / n as f32 * 255.0) as i32);
+                    let best = colors
+                        .iter()
+                        .min_by_key(|p| {
+                            let d = [p[0] as i32 - c[0], p[1] as i32 - c[1], p[2] as i32 - c[2]];
+                            2 * d[0] * d[0] + 4 * d[1] * d[1] + 3 * d[2] * d[2]
+                        })
+                        .unwrap();
+                    lut.extend_from_slice(&[best[0], best[1], best[2], 255]);
+                }
+            }
+        }
+        self.write_lut(&lut);
+    }
+
+    fn write_lut(&self, data: &[u8]) {
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.palette_lut, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(LUT_SIZE * 4), rows_per_image: Some(LUT_SIZE) },
+            wgpu::Extent3d { width: LUT_SIZE, height: LUT_SIZE, depth_or_array_layers: LUT_SIZE },
+        );
+    }
+
     /// Settings this renderer was created with.
     pub fn config(&self) -> RendererConfig {
         self.config
@@ -897,6 +981,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 0, resource: self.post_uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&color_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.post_sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.palette_view) },
             ],
         });
         self.post_targets = Some(PostTargets { size, color_view, depth_view, msaa_view, bind_group });
@@ -1002,14 +1087,26 @@ impl Renderer {
 
         let mut points = [PointLightRaw::zeroed(); MAX_POINT_LIGHTS];
         let mut count = 0;
-        for (_, (t, l)) in world.query::<(&Transform, &PointLight)>().iter() {
-            if count == MAX_POINT_LIGHTS {
-                break;
-            }
-            points[count] = PointLightRaw {
-                position: t.translation.extend(l.range.max(0.01)).into(),
-                color: (l.color * l.intensity).extend(1.0).into(),
-            };
+        // With more lights than slots, keep the ones that matter most near the camera.
+        let mut all: Vec<(f32, PointLightRaw)> = world
+            .query::<(&Transform, &PointLight)>()
+            .iter()
+            .filter(|(_, (_, l))| l.intensity > 0.0)
+            .map(|(_, (t, l))| {
+                let score = t.translation.distance(camera.position) - l.range;
+                let raw = PointLightRaw {
+                    position: t.translation.extend(l.range.max(0.01)).into(),
+                    color: (l.color * l.intensity).extend(1.0).into(),
+                };
+                (score, raw)
+            })
+            .collect();
+        if all.len() > MAX_POINT_LIGHTS {
+            all.select_nth_unstable_by(MAX_POINT_LIGHTS, |a, b| a.0.total_cmp(&b.0));
+            all.truncate(MAX_POINT_LIGHTS);
+        }
+        for (_, raw) in all {
+            points[count] = raw;
             count += 1;
         }
         let lights = LightsUniform {
@@ -1021,6 +1118,12 @@ impl Renderer {
             sky_zenith: lighting.sky_zenith.extend(1.0).into(),
             sky_horizon: lighting.sky_horizon.extend(1.0).into(),
             fog: lighting.fog_color.extend(lighting.fog_density.max(0.0)).into(),
+            sky: [
+                lighting.sky_texture.map_or(0.0, |t| t.0 as f32),
+                lighting.sky_scroll,
+                self.start.elapsed().as_secs_f32(),
+                lighting.sky_scale.max(0.01),
+            ],
             counts: [count as u32, lighting.soft_shadows as u32, 0, 0],
             points,
         };
@@ -1072,6 +1175,10 @@ impl Renderer {
                 t.size.1 as f32,
                 self.size.0 as f32,
                 self.size.1 as f32,
+                p.palette as u32 as f32,
+                0.0,
+                0.0,
+                0.0,
             ];
             self.queue.write_buffer(&self.post_uniform, 0, bytemuck::cast_slice(&data));
         } else {
