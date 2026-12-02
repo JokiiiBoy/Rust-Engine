@@ -17,7 +17,7 @@ A small, modular 3D game engine written in Rust. Free to use for any game (MIT l
 | **Retro look** | Optional low-resolution rendering with chunky upscaling, color quantization with ordered dithering, snapping to a custom palette (e.g. 256 colors) via a 3D lookup table, vignette and scanlines (`renderer.post`), scrolling two-layer cloud skies, distance fog, hard or soft shadows, MSAA on/off. |
 | **Collision** | Quake-style convex brushes (boxes, ramps, surf ridges, any plane set) with swept-box traces (the basis for FPS character controllers), ray segments through solids (bullet penetration) and brush→mesh generation. |
 | **UI** | Immediate-mode 2D overlay: rectangles and 8×8 bitmap text, drawn on top of the 3D scene. |
-| **Audio** | Fire-and-forget sound playback with distance attenuation and stereo panning (default `audio` feature; ALSA on Linux). |
+| **Audio** | One-shot sounds with distance attenuation, stereo panning, inter-ear delay and distance muffling (plus a muffle amount for occlusion), and looping sounds with live volume for music and ambience (default `audio` feature; ALSA on Linux). |
 | **Networking** | serde messages over non-blocking UDP (broadcast capable, for LAN discovery), with simulated latency, jitter and packet loss for testing. |
 | **Headless** | `Renderer::new_headless` + `render_to_image` render to a PNG with no window, for tests, CI and thumbnails. |
 
@@ -113,7 +113,7 @@ src/
 ├── app.rs          winit event loop, Game trait, Context, window/surface management
 ├── collision.rs    convex brushes, swept-box traces
 ├── ui.rs           2D overlay (rects + bitmap text)
-├── audio.rs        sound playback with 3D panning
+├── audio.rs        sound playback: 3D panning, muffling, loops
 ├── net.rs          UDP messaging with lag simulation
 ├── renderer/
 │   ├── mod.rs      wgpu device, pipelines, instancing, shadow + main + sky passes, readback
