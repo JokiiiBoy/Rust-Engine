@@ -250,6 +250,90 @@ impl Mesh {
         Ok(mesh)
     }
 
+    /// Parse Wavefront OBJ text (e.g. downloaded or embedded) into one mesh
+    /// with vertex colors. Colors come from `v x y z r g b` vertices (a common
+    /// extension) or, per face, from the `Kd` of the active `usemtl` material
+    /// in `mtl` (the .mtl file's text). Polygons are fan-triangulated;
+    /// missing normals are generated. White when no color is given.
+    pub fn parse_obj(obj: &str, mtl: Option<&str>) -> anyhow::Result<Self> {
+        let mut materials = std::collections::HashMap::new();
+        if let Some(mtl) = mtl {
+            let mut current = String::new();
+            for line in mtl.lines() {
+                let mut it = line.split_whitespace();
+                match it.next() {
+                    Some("newmtl") => current = it.collect::<Vec<_>>().join(" "),
+                    Some("Kd") => {
+                        let c: Vec<f32> = it.filter_map(|v| v.parse().ok()).collect();
+                        if c.len() >= 3 {
+                            materials.insert(current.clone(), Vec4::new(c[0], c[1], c[2], 1.0));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (mut pos, mut vcol, mut uvs, mut normals) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut color = Vec4::ONE;
+        let mut mesh = Mesh::default();
+        let mut has_normals = true;
+        let index = |s: &str, len: usize| -> anyhow::Result<Option<usize>> {
+            if s.is_empty() {
+                return Ok(None);
+            }
+            let i: i64 = s.parse()?;
+            let i = if i < 0 { len as i64 + i } else { i - 1 };
+            anyhow::ensure!(i >= 0 && (i as usize) < len, "OBJ index {s} out of range");
+            Ok(Some(i as usize))
+        };
+        for (n, line) in obj.lines().enumerate() {
+            let mut it = line.split_whitespace();
+            let floats = |it: std::str::SplitWhitespace| it.filter_map(|v| v.parse::<f32>().ok()).collect::<Vec<f32>>();
+            match it.next() {
+                Some("v") => {
+                    let f = floats(it);
+                    anyhow::ensure!(f.len() >= 3, "line {}: bad vertex", n + 1);
+                    pos.push(Vec3::new(f[0], f[1], f[2]));
+                    vcol.push((f.len() >= 6).then(|| Vec4::new(f[3], f[4], f[5], 1.0)));
+                }
+                Some("vt") => {
+                    let f = floats(it);
+                    uvs.push(Vec2::new(f.first().copied().unwrap_or(0.0), 1.0 - f.get(1).copied().unwrap_or(0.0)));
+                }
+                Some("vn") => {
+                    let f = floats(it);
+                    anyhow::ensure!(f.len() >= 3, "line {}: bad normal", n + 1);
+                    normals.push(Vec3::new(f[0], f[1], f[2]));
+                }
+                Some("usemtl") => color = materials.get(&it.collect::<Vec<_>>().join(" ")).copied().unwrap_or(Vec4::ONE),
+                Some("f") => {
+                    let mut corners = Vec::new();
+                    for c in it {
+                        let mut parts = c.split('/');
+                        let p = index(parts.next().unwrap_or(""), pos.len())?.ok_or_else(|| anyhow::anyhow!("line {}: face without vertex", n + 1))?;
+                        let t = index(parts.next().unwrap_or(""), uvs.len())?;
+                        let nn = index(parts.next().unwrap_or(""), normals.len())?;
+                        has_normals &= nn.is_some();
+                        let v = Vertex::new(pos[p], nn.map_or(Vec3::ZERO, |i| normals[i]), t.map_or(Vec2::ZERO, |i| uvs[i]));
+                        corners.push(v.with_color(vcol[p].unwrap_or(color)));
+                    }
+                    anyhow::ensure!(corners.len() >= 3, "line {}: face needs 3 corners", n + 1);
+                    let base = mesh.vertices.len() as u32;
+                    mesh.vertices.extend(corners.iter().copied());
+                    for k in 1..corners.len() as u32 - 1 {
+                        mesh.indices.extend([base, base + k, base + k + 1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        anyhow::ensure!(!mesh.indices.is_empty(), "OBJ has no faces");
+        if !has_normals {
+            mesh.compute_normals();
+        }
+        Ok(mesh)
+    }
+
     /// Box between -size/2 and size/2 whose top face is `top` (x, z) wide
     /// instead of `size` (x, z): a frustum/wedge. Useful for blades, stocks,
     /// boots and other tapered parts. `top_offset` shifts the top face.
@@ -433,5 +517,15 @@ mod tests {
         for v in &cube.vertices {
             assert!(v.position.iter().all(|c| c.abs() == 0.5));
         }
+    }
+
+    #[test]
+    fn parse_obj_with_colors() {
+        let obj = "v 0 0 0 1 0 0\nv 1 0 0 1 0 0\nv 1 1 0 1 0 0\nv 0 1 0\nusemtl blue\nf 1 2 3 4\n";
+        let m = Mesh::parse_obj(obj, Some("newmtl blue\nKd 0 0 1\n")).unwrap();
+        assert_eq!(m.indices.len(), 6, "quad -> two triangles");
+        assert_eq!(m.vertices[0].color, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(m.vertices[3].color, [0.0, 0.0, 1.0, 1.0], "material color for uncolored vertex");
+        assert!(Mesh::parse_obj("v 0 0 0\nf 1 2 3\n", None).is_err());
     }
 }

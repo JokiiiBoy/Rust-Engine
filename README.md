@@ -11,9 +11,9 @@ A small, modular 3D game engine written in Rust. Free to use for any game (MIT l
 | **Rendering** | [wgpu](https://wgpu.rs) forward renderer (Vulkan / Metal / DX12 / GL). Metallic-roughness PBR (GGX), directional sun with 2048² PCF shadow map (texel-snapped, so no shimmering), up to 32 point lights, hemispheric ambient + sky reflections, 4× MSAA, ACES tonemapping, procedural sky with sun disc. Up to 32 point lights (the most relevant ones near the camera are picked automatically). Automatic GPU instancing: one draw call per mesh. |
 | **ECS** | Entities & components via [hecs](https://github.com/Ralith/hecs). Any Rust struct can be a component. |
 | **Physics** | Fixed 120 Hz timestep, sphere and box colliders, sort-and-sweep broadphase, sequential-impulse solver with restitution and friction, positional correction (stable stacks), raycasts, contact reporting. Dynamic, static and kinematic bodies. |
-| **Meshes** | Cube, sphere, cylinder, tapered cylinder (frustum/cone), beveled box, plane and tapered-box primitives, arbitrary convex polygons, Wavefront OBJ loading, and per-vertex colors: build detailed multi-colored models from transformed primitives with `Mesh::append` / `add_box`, rendered in one draw call. |
+| **Meshes** | Cube, sphere, cylinder, tapered cylinder (frustum/cone), beveled box, plane and tapered-box primitives, arbitrary convex polygons, Wavefront OBJ loading from files or text (`Mesh::parse_obj`, with vertex colors or `.mtl` material colors), and per-vertex colors: build detailed multi-colored models from transformed primitives with `Mesh::append` / `add_box`, rendered in one draw call. |
 | **Camera / Input / Time** | Perspective camera, WASD + mouse fly-camera, screen-to-world rays, keyboard & mouse state (`down` / `pressed` / `released`), typed text for text fields, frame timing and FPS. |
-| **Textures** | Texture array with generated mipmaps; per-material textures mapped by mesh UVs or projected in world space (for level geometry), smooth or pixel-art (nearest) filtering. |
+| **Textures** | Texture array with generated mipmaps; per-material textures mapped by mesh UVs or projected in world space (for level geometry), smooth or pixel-art (nearest) filtering; textures can be replaced at runtime (`replace_texture`, e.g. for mods). |
 | **Retro look** | Optional low-resolution rendering with chunky upscaling, color quantization with ordered dithering, snapping to a custom palette (e.g. 256 colors) via a 3D lookup table, vignette and scanlines (`renderer.post`), scrolling two-layer cloud skies, distance fog, hard or soft shadows, MSAA on/off. |
 | **Collision** | Quake-style convex brushes (boxes, ramps, surf ridges, any plane set) with swept-box traces (the basis for FPS character controllers), ray segments through solids (bullet penetration) and brush→mesh generation. |
 | **UI** | Immediate-mode 2D overlay: rectangles and 8×8 bitmap text, drawn on top of the 3D scene. |
@@ -133,9 +133,9 @@ Built-in primitives are unit sized (cube spans ±0.5, sphere radius 0.5), matchi
 ## Current limitations
 
 - Box colliders are axis-aligned (rotation is ignored) and bodies don't rotate from collisions.
-- Opaque geometry only (no transparency), no textures yet (a procedural grid pattern instead), a single shadow-casting light.
+- Opaque geometry only (no transparency), a single shadow-casting light.
 
-Natural next steps: textures and glTF loading, oriented-box collision with angular dynamics, cascaded shadow maps.
+Natural next steps: glTF loading, oriented-box collision with angular dynamics, cascaded shadow maps.
 
 ## License
 

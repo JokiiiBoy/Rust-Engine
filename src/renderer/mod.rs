@@ -867,6 +867,24 @@ impl Renderer {
         if self.texture_count >= self.config.max_textures || rgba.len() < (width * height * 4) as usize || width == 0 || height == 0 {
             return None;
         }
+        let layer = self.texture_count;
+        self.write_layer(layer, rgba, width, height);
+        self.texture_count += 1;
+        Some(TextureHandle(layer))
+    }
+
+    /// Replace the image of an existing texture (e.g. a mod re-skinning a
+    /// built-in texture). Materials using the handle show the new image.
+    pub fn replace_texture(&mut self, handle: TextureHandle, rgba: &[u8], width: u32, height: u32) -> bool {
+        if handle.0 >= self.texture_count || rgba.len() < (width * height * 4) as usize || width == 0 || height == 0 {
+            return false;
+        }
+        self.write_layer(handle.0, rgba, width, height);
+        true
+    }
+
+    /// Resample to the layer size and upload with a full mip chain.
+    fn write_layer(&mut self, layer: u32, rgba: &[u8], width: u32, height: u32) {
         let size = self.config.texture_size;
         // Nearest resample to the layer size.
         let mut level: Vec<u8> = Vec::with_capacity((size * size * 4) as usize);
@@ -877,7 +895,6 @@ impl Renderer {
                 level.extend_from_slice(&rgba[i..i + 4]);
             }
         }
-        let layer = self.texture_count;
         let mut dim = size;
         let mut mip = 0;
         loop {
@@ -911,8 +928,6 @@ impl Renderer {
             dim = half;
             mip += 1;
         }
-        self.texture_count += 1;
-        Some(TextureHandle(layer))
     }
 
     /// Set the color palette used when [`PostSettings::palette`] is on. Every
