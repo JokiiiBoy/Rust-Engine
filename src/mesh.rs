@@ -402,6 +402,77 @@ impl Mesh {
         self.append(&Mesh::cube(), Mat4::from_scale_rotation_translation(size, rotation, center), color);
     }
 
+    /// Append a box with rounded edges and corners (see [`Mesh::rounded_box`]).
+    pub fn add_rounded_box(&mut self, center: Vec3, size: Vec3, radius: f32, rotation: glam::Quat, color: Vec4) {
+        self.append(&Mesh::rounded_box(size, radius, 3), Mat4::from_rotation_translation(rotation, center), color);
+    }
+
+    /// Box of `size` centered at the origin whose edges and corners are
+    /// rounded with `radius`, with smooth normals. `steps` arc segments per
+    /// 45 degrees (3 looks smooth). A radius of half the smallest side gives
+    /// a capsule- or pill-like shape.
+    pub fn rounded_box(size: Vec3, radius: f32, steps: u32) -> Self {
+        let h = size * 0.5;
+        let r = radius.clamp(0.0, h.min_element());
+        let inner = h - Vec3::splat(r);
+        let steps = steps.max(1);
+        // Coordinates along one axis: an arc from -h to -inner, the flat
+        // middle, then an arc from inner to h. Offsets r*tan(angle) give
+        // evenly spaced angles, and two neighbouring faces meet exactly on
+        // the 45-degree diagonal.
+        let coords = |i: f32, axis_r: f32| -> Vec<f32> {
+            let mut c = Vec::new();
+            for k in (1..=steps).rev() {
+                let a = std::f32::consts::FRAC_PI_4 * k as f32 / steps as f32;
+                c.push(-i - axis_r * a.tan());
+            }
+            c.push(-i);
+            if i > 1e-5 {
+                c.push(i);
+            }
+            for k in 1..=steps {
+                let a = std::f32::consts::FRAC_PI_4 * k as f32 / steps as f32;
+                c.push(i + axis_r * a.tan());
+            }
+            c
+        };
+        let faces = [
+            (Vec3::X, Vec3::NEG_Z, Vec3::Y),
+            (Vec3::NEG_X, Vec3::Z, Vec3::Y),
+            (Vec3::Y, Vec3::X, Vec3::NEG_Z),
+            (Vec3::NEG_Y, Vec3::X, Vec3::Z),
+            (Vec3::Z, Vec3::X, Vec3::Y),
+            (Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y),
+        ];
+        let mut mesh = Mesh::default();
+        for (n, u, v) in faces {
+            let (iu, iv) = (inner.dot(u.abs()), inner.dot(v.abs()));
+            let (cu, cv) = (coords(iu, r), coords(iv, r));
+            let (hu, hv) = (h.dot(u.abs()) + 1e-6, h.dot(v.abs()) + 1e-6);
+            let base = mesh.vertices.len() as u32;
+            for &b in &cv {
+                for &a in &cu {
+                    // Point on the virtual face plane at distance inner + r.
+                    let p = n * (inner.dot(n.abs()) + r) + u * a + v * b;
+                    let q = p.clamp(-inner, inner);
+                    let dir = (p - q).normalize_or(n);
+                    let pos = q + dir * r;
+                    let uv = Vec2::new(0.5 + 0.5 * (pos.dot(u) / hu), 0.5 - 0.5 * (pos.dot(v) / hv));
+                    mesh.vertices.push(Vertex::new(pos, dir, uv));
+                }
+            }
+            let w = cu.len() as u32;
+            for j in 0..cv.len() as u32 - 1 {
+                for i in 0..w - 1 {
+                    let a = base + j * w + i;
+                    let (b, c, d) = (a + 1, a + w + 1, a + w);
+                    mesh.indices.extend_from_slice(&[a, b, c, a, c, d]);
+                }
+            }
+        }
+        mesh
+    }
+
     /// Set every vertex color.
     pub fn colored(mut self, color: Vec4) -> Self {
         for v in &mut self.vertices {
@@ -449,6 +520,32 @@ impl Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_box_fits_its_size_and_is_closed() {
+        let size = Vec3::new(0.4, 1.0, 0.2);
+        let m = Mesh::rounded_box(size, 0.08, 3);
+        let (lo, hi) = m.bounds();
+        assert!((hi - size * 0.5).abs().max_element() < 1e-4, "{hi}");
+        assert!((lo + size * 0.5).abs().max_element() < 1e-4, "{lo}");
+        for v in &m.vertices {
+            let n = Vec3::from(v.normal);
+            assert!((n.length() - 1.0).abs() < 1e-4);
+            // Normals point outwards.
+            assert!(n.dot(Vec3::from(v.position)) > 0.0);
+        }
+        // Every triangle faces outwards.
+        for t in m.indices.chunks_exact(3) {
+            let p: Vec<Vec3> = t.iter().map(|&i| Vec3::from(m.vertices[i as usize].position)).collect();
+            let face = (p[1] - p[0]).cross(p[2] - p[0]);
+            if face.length() > 1e-9 {
+                assert!(face.dot(p[0] + p[1] + p[2]) > 0.0);
+            }
+        }
+        // A pill: radius as large as it can be.
+        let pill = Mesh::rounded_box(Vec3::new(0.2, 0.6, 0.2), 1.0, 3);
+        assert!(!pill.indices.is_empty());
+    }
 
     /// Every triangle's geometric normal must agree with its vertex normals,
     /// i.e. winding is CCW seen from outside.
