@@ -146,3 +146,30 @@ fn textured_sky_draws_clouds() {
     let px = renderer.render_to_image(&world, &camera, &sky).get_pixel(16, 8).0;
     assert!(px[0] > 120 && px[1] < 40 && px[2] < 40, "{px:?}");
 }
+
+#[test]
+fn bloom_glows_around_bright_objects_and_grading_desaturates() {
+    let Ok(mut renderer) = Renderer::new_headless(96, 96) else { return };
+    let cube = renderer.add_mesh(&Mesh::cube());
+    let mut world = World::new();
+    world.spawn((Transform::from_xyz(0.0, 0.0, 0.0).with_uniform_scale(0.3), MeshRenderer::new(cube, Material::color(1.0, 1.0, 1.0).unlit())));
+    let mut camera = Camera { position: Vec3::new(0.0, 0.0, 3.0), ..Default::default() };
+    camera.look_at(Vec3::ZERO);
+    // Black sky so only the cube is bright.
+    let dark = Lighting { sky_zenith: Vec3::ZERO, sky_horizon: Vec3::ZERO, fog_density: 0.0, ..Default::default() };
+    let plain = renderer.render_to_image(&world, &camera, &dark);
+    renderer.post = PostSettings { bloom: 1.5, bloom_threshold: 0.5, bloom_radius: 0.08, ..Default::default() };
+    let glow = renderer.render_to_image(&world, &camera, &dark);
+    // Just outside the cube's edge: dark without bloom, lit with it.
+    let edge = (48 + 7, 48);
+    let a = plain.get_pixel(edge.0, edge.1).0;
+    let b = glow.get_pixel(edge.0, edge.1).0;
+    assert!(b[0] > a[0] + 10, "bloom spreads light: {a:?} -> {b:?}");
+
+    // Saturation 0: a red cube comes out grey.
+    let mut world = World::new();
+    world.spawn((Transform::IDENTITY, MeshRenderer::new(cube, Material::color(1.0, 0.0, 0.0).unlit())));
+    renderer.post = PostSettings { saturation: 0.0, ..Default::default() };
+    let p = renderer.render_to_image(&world, &camera, &dark).get_pixel(48, 48).0;
+    assert!((p[0] as i32 - p[1] as i32).abs() < 4 && (p[1] as i32 - p[2] as i32).abs() < 4, "grey: {p:?}");
+}

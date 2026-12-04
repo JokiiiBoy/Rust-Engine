@@ -34,7 +34,8 @@ impl Default for RendererConfig {
     }
 }
 
-/// Retro post-processing, changeable at any time through [`Renderer::post`].
+/// Post-processing (retro effects, bloom and color grading), changeable at
+/// any time through [`Renderer::post`].
 /// All effects are off by default.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PostSettings {
@@ -52,17 +53,58 @@ pub struct PostSettings {
     /// Snap every pixel to the palette set with [`Renderer::set_palette`]
     /// (e.g. a 256-color palette for a classic 90s look).
     pub palette: bool,
+    /// Glow around bright pixels (lights, flames, emissive surfaces), 0..2.
+    pub bloom: f32,
+    /// Brightness (0..1) above which pixels start to glow.
+    pub bloom_threshold: f32,
+    /// Glow radius as a fraction of the screen height (e.g. 0.015).
+    pub bloom_radius: f32,
+    /// Color grading: overall brightness multiplier (1 = unchanged).
+    pub exposure: f32,
+    /// Contrast around mid-grey (1 = unchanged).
+    pub contrast: f32,
+    /// Color saturation (1 = unchanged, 0 = greyscale).
+    pub saturation: f32,
+    /// Color multiplier applied after grading ([1, 1, 1] = unchanged).
+    pub tint: [f32; 3],
+    /// Animated film grain strength, 0..1.
+    pub grain: f32,
 }
 
 impl Default for PostSettings {
     fn default() -> Self {
-        Self { pixel_size: 1, color_levels: 0, dither: 0.0, vignette: 0.0, scanlines: 0.0, palette: false }
+        Self {
+            pixel_size: 1,
+            color_levels: 0,
+            dither: 0.0,
+            vignette: 0.0,
+            scanlines: 0.0,
+            palette: false,
+            bloom: 0.0,
+            bloom_threshold: 0.75,
+            bloom_radius: 0.015,
+            exposure: 1.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            tint: [1.0, 1.0, 1.0],
+            grain: 0.0,
+        }
     }
 }
 
 impl PostSettings {
     pub fn is_active(&self) -> bool {
-        self.pixel_size > 1 || self.color_levels > 1 || self.vignette > 0.0 || self.scanlines > 0.0 || self.palette
+        self.pixel_size > 1
+            || self.color_levels > 1
+            || self.vignette > 0.0
+            || self.scanlines > 0.0
+            || self.palette
+            || self.bloom > 0.0
+            || self.grain > 0.0
+            || self.exposure != 1.0
+            || self.contrast != 1.0
+            || self.saturation != 1.0
+            || self.tint != [1.0, 1.0, 1.0]
     }
 }
 
@@ -199,6 +241,7 @@ pub struct Renderer {
     post_layout: wgpu::BindGroupLayout,
     post_uniform: wgpu::Buffer,
     post_sampler: wgpu::Sampler,
+    post_linear_sampler: wgpu::Sampler,
     post_targets: Option<PostTargets>,
     palette_lut: wgpu::Texture,
     palette_view: wgpu::TextureView,
@@ -522,6 +565,12 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
+        let post_linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("post linear sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let ui_globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ui globals"),
             size: 16,
@@ -645,6 +694,12 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let palette_lut = device.create_texture(&wgpu::TextureDescriptor {
@@ -680,7 +735,7 @@ impl Renderer {
         });
         let post_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("post uniform"),
-            size: 48,
+            size: 96,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -732,6 +787,7 @@ impl Renderer {
             post_layout,
             post_uniform,
             post_sampler,
+            post_linear_sampler,
             post_targets: None,
             palette_lut,
             palette_view,
@@ -997,6 +1053,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&color_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.post_sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.palette_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.post_linear_sampler) },
             ],
         });
         self.post_targets = Some(PostTargets { size, color_view, depth_view, msaa_view, bind_group });
@@ -1193,6 +1250,18 @@ impl Renderer {
                 p.palette as u32 as f32,
                 0.0,
                 0.0,
+                0.0,
+                p.exposure.max(0.0),
+                p.contrast.max(0.0),
+                p.saturation.max(0.0),
+                p.grain.clamp(0.0, 1.0),
+                p.bloom.max(0.0),
+                p.bloom_threshold.clamp(0.0, 1.0),
+                p.bloom_radius.clamp(0.0, 0.1),
+                self.start.elapsed().as_secs_f32() % 1000.0,
+                p.tint[0].max(0.0),
+                p.tint[1].max(0.0),
+                p.tint[2].max(0.0),
                 0.0,
             ];
             self.queue.write_buffer(&self.post_uniform, 0, bytemuck::cast_slice(&data));

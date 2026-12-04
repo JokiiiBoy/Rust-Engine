@@ -14,6 +14,7 @@ A small, modular 3D game engine written in Rust. Free to use for any game (MIT l
 | **Meshes** | Cube, sphere, cylinder, tapered cylinder (frustum/cone), beveled box, plane and tapered-box primitives, arbitrary convex polygons, Wavefront OBJ loading from files or text (`Mesh::parse_obj`, with vertex colors or `.mtl` material colors), and per-vertex colors: build detailed multi-colored models from transformed primitives with `Mesh::append` / `add_box`, rendered in one draw call. |
 | **Camera / Input / Time** | Perspective camera, WASD + mouse fly-camera, screen-to-world rays, keyboard & mouse state (`down` / `pressed` / `released`), typed text for text fields, frame timing and FPS. |
 | **Textures** | Texture array with generated mipmaps; per-material textures mapped by mesh UVs or projected in world space (for level geometry), smooth or pixel-art (nearest) filtering; textures can be replaced at runtime (`replace_texture`, e.g. for mods). |
+| **Bloom and grading** | Glow around lights, flames and emissive surfaces; exposure, contrast, saturation and tint grading; animated film grain (`renderer.post`). |
 | **Retro look** | Optional low-resolution rendering with chunky upscaling, color quantization with ordered dithering, snapping to a custom palette (e.g. 256 colors) via a 3D lookup table, vignette and scanlines (`renderer.post`), scrolling two-layer cloud skies, distance fog, hard or soft shadows, MSAA on/off. |
 | **Collision** | Quake-style convex brushes (boxes, ramps, surf ridges, any plane set) with swept-box traces (the basis for FPS character controllers), ray segments through solids (bullet penetration) and brush→mesh generation. |
 | **UI** | Immediate-mode 2D overlay: rectangles and 8×8 bitmap text, drawn on top of the 3D scene. |
@@ -42,7 +43,9 @@ let config = EngineConfig {
     ..Default::default()
 };
 // At any time:
-ctx.renderer.post = PostSettings { pixel_size: 3, color_levels: 24, dither: 0.6, vignette: 0.3, scanlines: 0.0 };
+ctx.renderer.post = PostSettings { pixel_size: 3, color_levels: 24, dither: 0.6, vignette: 0.3, ..Default::default() };
+// Or a modern look: glow and grading.
+ctx.renderer.post = PostSettings { bloom: 0.8, bloom_threshold: 0.7, contrast: 1.1, saturation: 0.9, grain: 0.2, ..Default::default() };
 ctx.lighting.fog_density = 0.012;
 ctx.lighting.soft_shadows = false;
 ctx.renderer.set_palette(&my_256_colors);          // then PostSettings { palette: true, .. }
