@@ -200,6 +200,18 @@ fn grid_pattern(p: vec3<f32>, n: vec3<f32>, cell: f32) -> vec2<f32> {
     return vec2<f32>(max(minor * 0.45, major), checker);
 }
 
+// Auras: seen through walls, a faint fill with a bright glowing silhouette.
+@fragment
+fn fs_aura(in: VertexOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.normal);
+    let v = normalize(camera.position.xyz - in.world_pos);
+    let rim = 1.0 - abs(dot(n, v));
+    let edge = pow(rim, 2.5);
+    let pulse = 0.85 + 0.15 * sin(lights.sky.z * 3.0);
+    let a = (0.35 + 2.4 * edge) * in.color.a * pulse;
+    return vec4<f32>(in.color.rgb * a * 1.6, 0.0);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Derivatives must be taken in uniform control flow, so do this first.

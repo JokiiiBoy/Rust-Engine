@@ -100,11 +100,21 @@ pub struct MeshRenderer {
     pub material: Material,
     pub visible: bool,
     pub cast_shadows: bool,
+    /// Draw as a glowing aura seen through walls: drawn after everything
+    /// else, ignoring depth, in the material's base color (alpha = strength),
+    /// bright at the silhouette edges. Auras cast no shadows.
+    pub aura: bool,
 }
 
 impl MeshRenderer {
     pub fn new(mesh: MeshHandle, material: Material) -> Self {
-        Self { mesh, material, visible: true, cast_shadows: true }
+        Self { mesh, material, visible: true, cast_shadows: true, aura: false }
+    }
+    /// An aura seen through walls in this (sRGB) color; `strength` 0..1.
+    pub fn aura(mesh: MeshHandle, r: f32, g: f32, b: f32, strength: f32) -> Self {
+        let mut material = Material::color(r, g, b);
+        material.base_color.w = strength;
+        Self { mesh, material, visible: true, cast_shadows: false, aura: true }
     }
     pub fn without_shadows(mut self) -> Self {
         self.cast_shadows = false;

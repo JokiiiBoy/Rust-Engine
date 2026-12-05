@@ -215,6 +215,7 @@ pub struct Renderer {
     main_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
+    aura_pipeline: wgpu::RenderPipeline,
     shadow_view: wgpu::TextureView,
 
     depth_view: wgpu::TextureView,
@@ -222,7 +223,7 @@ pub struct Renderer {
 
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
-    scratch: Vec<((bool, MeshHandle), InstanceRaw)>,
+    scratch: Vec<((bool, bool, MeshHandle), InstanceRaw)>,
 
     ui_pipeline: wgpu::RenderPipeline,
     ui_bind_group: wgpu::BindGroup,
@@ -511,6 +512,42 @@ impl Renderer {
             cache: None,
         });
 
+        let aura_target = [Some(wgpu::ColorTargetState {
+            format: color_format,
+            blend: Some(wgpu::BlendState {
+                color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+                alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+            }),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let aura_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("aura pipeline"),
+            layout: Some(&main_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &buffers,
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample,
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_aura"),
+                targets: &aura_target,
+                compilation_options: Default::default(),
+            }),
+            multiview: None,
+            cache: None,
+        });
+
         let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sky pipeline"),
             layout: Some(&main_pl),
@@ -767,6 +804,7 @@ impl Renderer {
             main_pipeline,
             shadow_pipeline,
             sky_pipeline,
+            aura_pipeline,
             shadow_view,
             depth_view,
             msaa_view,
@@ -1099,7 +1137,7 @@ impl Renderer {
             }
             let m = &r.material;
             self.scratch.push((
-                (!r.cast_shadows, r.mesh),
+                (r.aura, !r.cast_shadows || r.aura, r.mesh),
                 InstanceRaw {
                     model: t.matrix().to_cols_array_2d(),
                     normal: t.normal_matrix().to_cols_array_2d(),
@@ -1127,8 +1165,8 @@ impl Renderer {
         if !raw.is_empty() {
             self.queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&raw));
         }
-        // Batches of (no_shadow, mesh); shadow casters sort first.
-        let mut batches: Vec<((bool, MeshHandle), std::ops::Range<u32>)> = Vec::new();
+        // Batches of (aura, no_shadow, mesh); shadow casters sort first, auras last.
+        let mut batches: Vec<((bool, bool, MeshHandle), std::ops::Range<u32>)> = Vec::new();
         for (i, (key, _)) in self.scratch.iter().enumerate() {
             match batches.last_mut() {
                 Some((k, range)) if k == key => range.end = i as u32 + 1,
@@ -1220,7 +1258,7 @@ impl Renderer {
                 pass.set_pipeline(&self.shadow_pipeline);
                 pass.set_bind_group(0, &self.shadow_bind_group, &[]);
                 pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-                for ((no_shadow, mesh), range) in &batches {
+                for ((_, no_shadow, mesh), range) in &batches {
                     if *no_shadow {
                         continue;
                     }
@@ -1299,7 +1337,10 @@ impl Renderer {
             pass.set_bind_group(0, &self.main_bind_group, &[]);
             pass.set_pipeline(&self.main_pipeline);
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            for ((_, mesh), range) in &batches {
+            for ((aura, _, mesh), range) in &batches {
+                if *aura {
+                    continue;
+                }
                 let m = &self.meshes[mesh.0 as usize];
                 pass.set_vertex_buffer(0, m.vertices.slice(..));
                 pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1311,6 +1352,21 @@ impl Renderer {
             pass.set_pipeline(&self.sky_pipeline);
             pass.draw(0..3, 0..1);
             stats.draw_calls += 1;
+
+            // Auras over everything.
+            if batches.iter().any(|((aura, _, _), _)| *aura) {
+                pass.set_pipeline(&self.aura_pipeline);
+                for ((aura, _, mesh), range) in &batches {
+                    if !*aura {
+                        continue;
+                    }
+                    let m = &self.meshes[mesh.0 as usize];
+                    pass.set_vertex_buffer(0, m.vertices.slice(..));
+                    pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.index_count, 0, range.clone());
+                    stats.draw_calls += 1;
+                }
+            }
 
             if ui_count > 0 && !post {
                 pass.set_pipeline(&self.ui_pipeline);
