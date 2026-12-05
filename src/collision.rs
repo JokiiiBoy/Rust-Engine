@@ -149,6 +149,26 @@ impl Brush {
         Self::from_planes(planes).expect("degenerate ridge")
     }
 
+    /// Cut the four vertical edges of a box-shaped brush with 45° bevel
+    /// planes, for collision only (it still renders square). A box sliding
+    /// round a corner glides along the bevel instead of catching on the
+    /// edge, which makes characters round corners smoothly. `cut` is how far
+    /// the bevel sits in from the corner, measured along the diagonal; it is
+    /// capped at a third of the brush's thinner side.
+    pub fn with_corner_bevels(mut self, cut: f32) -> Self {
+        let size = self.max - self.min;
+        let cut = cut.min(size.x.min(size.z) / 3.0);
+        if cut <= 0.0 {
+            return self;
+        }
+        for (sx, sz) in [(1.0f32, 1.0f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            let normal = Vec3::new(sx, 0.0, sz).normalize();
+            let corner = Vec3::new(if sx > 0.0 { self.max.x } else { self.min.x }, 0.0, if sz > 0.0 { self.max.z } else { self.min.z });
+            self.planes.push(Plane::new(normal, normal.dot(corner) - cut));
+        }
+        self
+    }
+
     pub fn contains(&self, p: Vec3) -> bool {
         self.planes.iter().all(|pl| pl.distance(p) <= 0.0)
     }
@@ -411,6 +431,22 @@ fn clip_to_brush(trace: &mut Trace, index: usize, brush: &Brush, start: Vec3, en
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beveled_corners_deflect_instead_of_stopping() {
+        // Moving straight at a wall's end, just inside its edge: a square
+        // corner stops the box dead; a beveled one pushes it round.
+        let square = CollisionWorld::new(vec![Brush::cuboid(Vec3::new(-0.2, 0.0, -3.0), Vec3::new(0.2, 2.0, 0.0))]);
+        let beveled = CollisionWorld::new(vec![Brush::cuboid(Vec3::new(-0.2, 0.0, -3.0), Vec3::new(0.2, 2.0, 0.0)).with_corner_bevels(0.12)]);
+        let half = Vec3::new(0.3, 0.8, 0.3);
+        let (start, end) = (Vec3::new(0.45, 1.0, 1.0), Vec3::new(0.45, 1.0, -1.0));
+        let a = square.trace_box(start, end, half);
+        let b = beveled.trace_box(start, end, half);
+        assert_eq!(a.normal, Vec3::Z, "the square end face blocks head-on");
+        assert!(b.normal.x > 0.5 && b.normal.z > 0.5, "the bevel turns the box aside: {:?}", b.normal);
+        // Rendering still uses the six real faces.
+        assert_eq!(Brush::cuboid(Vec3::ZERO, Vec3::ONE).with_corner_bevels(0.1).vertices().len(), 8);
+    }
 
     #[test]
     fn ray_hits_box_top() {
