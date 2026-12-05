@@ -54,6 +54,7 @@ struct InstanceIn {
     @location(10) color: vec4<f32>,
     @location(11) material: vec4<f32>, // roughness, metallic, emissive, unlit
     @location(12) extra: vec4<f32>,    // grid strength, grid cell size
+    @location(14) detail: vec4<f32>,   // x = pattern, y = strength, z = scale, w = triplanar texture
 };
 
 struct VertexOut {
@@ -64,6 +65,9 @@ struct VertexOut {
     @location(3) material: vec4<f32>,
     @location(4) extra: vec4<f32>,
     @location(5) uv: vec2<f32>,
+    @location(6) local_pos: vec3<f32>,
+    @location(7) local_normal: vec3<f32>,
+    @location(8) detail: vec4<f32>,
 };
 
 @vertex
@@ -79,6 +83,9 @@ fn vs_main(v: VertexIn, i: InstanceIn) -> VertexOut {
     out.material = i.material;
     out.extra = i.extra;
     out.uv = v.uv;
+    out.local_pos = v.position;
+    out.local_normal = v.normal;
+    out.detail = i.detail;
     return out;
 }
 
@@ -276,6 +283,54 @@ fn grid_pattern(p: vec3<f32>, n: vec3<f32>, cell: f32) -> vec2<f32> {
     return vec2<f32>(max(minor * 0.45, major), checker);
 }
 
+fn hash31(p: vec3<f32>) -> f32 {
+    var q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yxz + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn noise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let n000 = hash31(i);
+    let n100 = hash31(i + vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = hash31(i + vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = hash31(i + vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = hash31(i + vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = hash31(i + vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = hash31(i + vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = hash31(i + vec3<f32>(1.0, 1.0, 1.0));
+    return mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y), mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z);
+}
+
+fn fbm3(p: vec3<f32>) -> f32 {
+    return noise3(p) * 0.55 + noise3(p * 2.07 + 13.1) * 0.3 + noise3(p * 4.13 + 27.7) * 0.15;
+}
+
+// Surface detail height (0..1) for a pattern at position p (in pattern cells):
+// 1 noise (stone, snow, plaster), 2 woven fabric, 3 wood grain along Y,
+// 4 fur and hair strands along Y, 5 hammered metal.
+fn detail_height(kind: f32, p: vec3<f32>) -> f32 {
+    if kind < 0.5 {
+        return 0.5;
+    } else if kind < 1.5 {
+        return fbm3(p);
+    } else if kind < 2.5 {
+        // A fine weave (three threads per cell) over soft, uneven fibres.
+        let f = p * 3.0;
+        let w = sin(f.x * 6.2831853) * sin(f.y * 6.2831853) + sin(f.z * 6.2831853) * sin(f.y * 6.2831853 + 1.57);
+        return 0.5 + 0.12 * w + 0.35 * (fbm3(p * 0.6) - 0.5);
+    } else if kind < 3.5 {
+        let n = fbm3(p * vec3<f32>(0.35, 0.03, 0.35));
+        return 0.5 + 0.5 * sin((p.x * 0.9 + p.z * 0.4 + n * 5.0) * 6.2831853 * 0.5);
+    } else if kind < 4.5 {
+        return noise3(p * vec3<f32>(1.0, 0.08, 1.0)) * 0.7 + noise3(p * vec3<f32>(2.3, 0.15, 2.3)) * 0.3;
+    }
+    let c = noise3(p * 0.5);
+    return 1.0 - pow(abs(c * 2.0 - 1.0), 0.5);
+}
+
 // Auras: seen through walls, a faint fill with a bright glowing silhouette.
 @fragment
 fn fs_aura(in: VertexOut) -> @location(0) vec4<f32> {
@@ -292,6 +347,25 @@ fn fs_aura(in: VertexOut) -> @location(0) vec4<f32> {
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Derivatives must be taken in uniform control flow, so do this first.
     let grid = grid_pattern(in.world_pos, in.normal, max(in.extra.y, 0.01));
+    // Surface detail, bumped through screen-space derivatives (no tangents
+    // needed): pattern in mesh space, or world space for world-mapped
+    // level geometry. Also computed in uniform control flow.
+    let world_mapped = in.extra.w > 0.0 && in.extra.z > 0.5;
+    let pattern_pos = select(in.local_pos, in.world_pos, world_mapped) * max(in.detail.z, 1e-3);
+    // Pattern 6 = per vertex: the vertex color's alpha picks it (see mesh::with_detail).
+    let picked = round(in.color.a * 10.0);
+    // Plain vertex colors (alpha 1) get no relief.
+    let kind = select(in.detail.x, select(picked, 0.0, picked > 5.5), in.detail.x > 5.5);
+    let height = detail_height(kind, pattern_pos);
+    let dpx = dpdx(in.world_pos);
+    let dpy = dpdy(in.world_pos);
+    let lpx = dpdx(in.local_pos);
+    let lpy = dpdy(in.local_pos);
+    // Mesh-to-world size, so the relief keeps its depth on scaled meshes.
+    let to_world = select(length(dpx) / max(length(lpx), 1e-8), 1.0, world_mapped);
+    let bump_h = height * in.detail.y * 0.35 / max(in.detail.z, 1e-3) * to_world;
+    let dhx = dpdx(bump_h);
+    let dhy = dpdy(bump_h);
     // Texture: extra.z = layer (0 = plain white), extra.w = scale; positive
     // scale projects in world space (tile size in meters, for level geometry),
     // negative uses the mesh UVs times |scale|.
@@ -304,13 +378,36 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
     let scale = in.extra.w;
     let tex_uv = select(in.uv * abs(scale), wuv / max(scale, 1e-3), scale > 0.0);
-    let texel = textureSample(textures, texture_sampler, tex_uv, i32(in.extra.z + 0.5));
+    var texel = textureSample(textures, texture_sampler, tex_uv, i32(in.extra.z + 0.5));
+    if in.detail.w > 0.5 {
+        // Triplanar in mesh space (sculpted meshes have no UVs).
+        let layer = i32(in.extra.z + 0.5);
+        let ts = 1.0 / max(abs(scale), 1e-3);
+        var w = pow(abs(normalize(in.local_normal)), vec3<f32>(4.0));
+        w = w / max(w.x + w.y + w.z, 1e-4);
+        let tx = textureSampleGrad(textures, texture_sampler, in.local_pos.zy * ts, layer, lpx.zy * ts, lpy.zy * ts);
+        let ty = textureSampleGrad(textures, texture_sampler, in.local_pos.xz * ts, layer, lpx.xz * ts, lpy.xz * ts);
+        let tz = textureSampleGrad(textures, texture_sampler, in.local_pos.xy * ts, layer, lpx.xy * ts, lpy.xy * ts);
+        texel = tx * w.x + ty * w.y + tz * w.z;
+    }
     var albedo = in.color.rgb * texel.rgb;
     albedo = albedo * (1.0 - in.extra.x * (grid.x * 0.45 + grid.y * 0.08));
+    // Detail: crevices a little darker, raised parts a little lighter.
+    albedo = albedo * (1.0 + (height - 0.5) * min(in.detail.y, 1.0) * 0.4 * f32(kind > 0.5));
     if in.material.w > 0.5 {
         return vec4<f32>(atmosphere(albedo, in.world_pos), 1.0);
     }
-    let n = normalize(in.normal);
+    var n = normalize(in.normal);
+    if kind > 0.5 && in.detail.y > 0.0 {
+        let r1 = cross(dpy, n);
+        let r2 = cross(n, dpx);
+        let det = dot(dpx, r1);
+        let grad = sign(det) * (dhx * r1 + dhy * r2);
+        let bumped = abs(det) * n - grad;
+        if dot(bumped, bumped) > 1e-20 {
+            n = normalize(bumped);
+        }
+    }
     let v = normalize(camera.position.xyz - in.world_pos);
     let roughness = clamp(in.material.x, 0.05, 1.0);
     let metallic = clamp(in.material.y, 0.0, 1.0);

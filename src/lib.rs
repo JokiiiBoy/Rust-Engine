@@ -49,6 +49,7 @@ pub mod mesh;
 pub mod net;
 pub mod physics;
 pub mod renderer;
+pub mod sdf;
 pub mod time;
 pub mod transform;
 pub mod ui;
@@ -68,7 +69,8 @@ pub mod prelude {
     pub use crate::collision::{Axis, Brush, CollisionWorld, Plane, RaySegment, Trace};
     pub use crate::ui::Ui;
     pub use crate::camera::{Camera, FlyCamera};
-    pub use crate::components::{Lighting, Material, MeshRenderer, PointLight, TextureMapping};
+    pub use crate::components::{Detail, Lighting, Material, MeshRenderer, PointLight, TextureMapping};
+    pub use crate::sdf::{Sculpt, Shape};
     pub use crate::input::{Input, KeyCode, MouseButton};
     pub use crate::mesh::{srgb, Mesh, Vertex};
     pub use crate::physics::{BodyType, Collider, Physics, RayHit, RigidBody};

@@ -34,6 +34,12 @@ pub fn srgb(r: f32, g: f32, b: f32) -> Vec4 {
     Vec4::new(lin(r), lin(g), lin(b), 1.0)
 }
 
+/// A vertex color that also picks a surface detail pattern, for materials
+/// using [`crate::components::Detail::PerVertex`] (stored in the alpha).
+pub fn with_detail(color: Vec4, detail: crate::components::Detail) -> Vec4 {
+    Vec4::new(color.x, color.y, color.z, detail as u32 as f32 / 10.0)
+}
+
 /// CPU-side triangle mesh (counter-clockwise front faces).
 ///
 /// Built-in primitives are unit sized: the cube spans -0.5..0.5, the sphere
@@ -46,6 +52,36 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    /// Terrain: a `size_x` by `size_z` grid centered on the origin with
+    /// `cells` quads along its longer side, raised to `height(x, z)`. UVs are
+    /// world meters; normals follow the slopes.
+    pub fn heightfield(size_x: f32, size_z: f32, cells: u32, height: impl Fn(f32, f32) -> f32) -> Self {
+        let step = size_x.max(size_z) / cells.max(1) as f32;
+        let nx = (size_x / step).ceil().max(1.0) as u32;
+        let nz = (size_z / step).ceil().max(1.0) as u32;
+        let (dx, dz) = (size_x / nx as f32, size_z / nz as f32);
+        let mut m = Mesh::default();
+        let e = step * 0.5;
+        for j in 0..=nz {
+            for i in 0..=nx {
+                let x = -size_x * 0.5 + i as f32 * dx;
+                let z = -size_z * 0.5 + j as f32 * dz;
+                let y = height(x, z);
+                let n = Vec3::new(height(x - e, z) - height(x + e, z), 2.0 * e, height(x, z - e) - height(x, z + e)).normalize();
+                m.vertices.push(Vertex::new(Vec3::new(x, y, z), n, Vec2::new(x, z)));
+            }
+        }
+        let row = nx + 1;
+        for j in 0..nz {
+            for i in 0..nx {
+                let a = j * row + i;
+                let (b, c, d) = (a + 1, a + row, a + row + 1);
+                m.indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        m
+    }
+
     /// Unit cube centered at the origin.
     pub fn cube() -> Self {
         // (normal, u, v) with u × v = normal so each quad winds CCW.
@@ -624,5 +660,24 @@ mod tests {
         assert_eq!(m.vertices[0].color, [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(m.vertices[3].color, [0.0, 0.0, 1.0, 1.0], "material color for uncolored vertex");
         assert!(Mesh::parse_obj("v 0 0 0\nf 1 2 3\n", None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod heightfield_tests {
+    use super::*;
+
+    #[test]
+    fn heightfield_follows_the_function_and_faces_up() {
+        let m = Mesh::heightfield(10.0, 4.0, 20, |x, _| x * 0.1);
+        assert_eq!(m.vertices.len(), 21 * 9);
+        for v in &m.vertices {
+            assert!((v.position[1] - v.position[0] * 0.1).abs() < 1e-5);
+            assert!(v.normal[1] > 0.99 && v.normal[0] < 0.0);
+        }
+        for t in m.indices.chunks_exact(3) {
+            let p = |i: u32| Vec3::from(m.vertices[i as usize].position);
+            assert!((p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0])).y > 0.0);
+        }
     }
 }

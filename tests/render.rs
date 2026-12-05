@@ -245,3 +245,38 @@ fn ambient_occlusion_darkens_creases() {
         assert!((shaded_open - plain_open).abs() < 25.0, "msaa {msaa}: open floor {shaded_open} vs {plain_open}");
     }
 }
+
+#[test]
+fn detail_bumps_vary_the_shading_of_a_flat_wall() {
+    let Ok(mut renderer) = Renderer::new_headless(64, 64) else { return };
+    let cube = renderer.add_mesh(&Mesh::cube());
+    let camera = Camera { position: Vec3::new(0.0, 0.0, 2.0), ..Default::default() };
+    let lighting = Lighting { shadows: false, sun_direction: Vec3::new(-0.6, -0.3, -0.7).normalize(), ..Default::default() };
+    let spread = |renderer: &mut Renderer, mat: Material| {
+        let mut world = World::new();
+        world.spawn((Transform::from_xyz(0.0, 0.0, -1.0).with_scale(Vec3::new(6.0, 6.0, 1.0)), MeshRenderer::new(cube, mat)));
+        let img = renderer.render_to_image(&world, &camera, &lighting);
+        let lum: Vec<f32> = img.pixels().map(|p| p.0[0] as f32).collect();
+        let mean = lum.iter().sum::<f32>() / lum.len() as f32;
+        (lum.iter().map(|l| (l - mean).powi(2)).sum::<f32>() / lum.len() as f32).sqrt()
+    };
+    let flat = spread(&mut renderer, Material::color(0.7, 0.7, 0.7));
+    let bumpy = spread(&mut renderer, Material::color(0.7, 0.7, 0.7).with_detail(Detail::Noise, 1.0, 2.0));
+    assert!(bumpy > flat + 4.0, "flat {flat}, bumpy {bumpy}");
+}
+
+#[test]
+fn sculpted_mesh_renders_with_a_triplanar_texture() {
+    let Ok(mut renderer) = Renderer::new_headless(48, 48) else { return };
+    let mut s = Sculpt::new();
+    s.add(Shape::sphere(0.5), Vec4::ONE);
+    s.add(Shape::sphere(0.3), Vec4::ONE).at(Vec3::new(0.0, 0.5, 0.0)).blend(0.2);
+    let mesh = renderer.add_mesh(&s.mesh(0.03));
+    let red = [255u8, 30, 30, 255].repeat(16);
+    let tex = renderer.add_texture(&red, 4, 4).unwrap();
+    let mut world = World::new();
+    world.spawn((Transform::IDENTITY, MeshRenderer::new(mesh, Material::color(1.0, 1.0, 1.0).with_triplanar_texture(tex, 0.5).unlit())));
+    let camera = Camera { position: Vec3::new(0.0, 0.2, 2.5), ..Default::default() };
+    let px = renderer.render_to_image(&world, &camera, &Lighting::default()).get_pixel(24, 24).0;
+    assert!(px[0] > 200 && px[1] < 80, "{px:?}");
+}

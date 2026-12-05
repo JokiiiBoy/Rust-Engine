@@ -9,6 +9,31 @@ pub enum TextureMapping {
     /// Project in world space along the dominant axis, repeating every
     /// `texture_scale` meters. Ideal for level geometry.
     World,
+    /// Blend three projections in mesh space, repeating every
+    /// `texture_scale` mesh units. For meshes without UVs (sculpts), and it
+    /// stays put on moving objects.
+    Triplanar,
+}
+
+/// Fine procedural surface relief, shaded as bumps (no extra geometry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Detail {
+    #[default]
+    None,
+    /// Irregular bumps: stone, plaster, snow, leather.
+    Noise,
+    /// Woven cloth.
+    Fabric,
+    /// Wood grain running along the mesh's Y axis.
+    Wood,
+    /// Fur or hair strands along Y.
+    Fur,
+    /// Hammered, dented metal.
+    Hammered,
+    /// Chosen per vertex by the vertex color's alpha
+    /// ([`crate::mesh::with_detail`]), so one mesh can mix cloth, fur and
+    /// leather.
+    PerVertex,
 }
 use glam::{Vec3, Vec4};
 
@@ -34,6 +59,13 @@ pub struct Material {
     pub texture_mapping: TextureMapping,
     /// UV multiplier (mesh mapping) or tile size in meters (world mapping).
     pub texture_scale: f32,
+    /// Surface relief pattern ([`Material::with_detail`]).
+    pub detail: Detail,
+    /// Relief depth (0 = flat, 1 = strong).
+    pub detail_strength: f32,
+    /// Pattern cells per meter (mesh units; world units for world-mapped
+    /// textures).
+    pub detail_scale: f32,
 }
 
 impl Default for Material {
@@ -45,6 +77,9 @@ impl Default for Material {
             texture: None,
             texture_mapping: TextureMapping::Mesh,
             texture_scale: 1.0,
+            detail: Detail::None,
+            detail_strength: 0.0,
+            detail_scale: 1.0,
         }
     }
 }
@@ -85,6 +120,21 @@ impl Material {
         self.texture = Some(texture);
         self.texture_mapping = TextureMapping::World;
         self.texture_scale = tile_size;
+        self
+    }
+    /// Texture projected three ways in mesh space (for sculpted meshes),
+    /// repeating every `tile_size` units.
+    pub fn with_triplanar_texture(mut self, texture: TextureHandle, tile_size: f32) -> Self {
+        self.texture = Some(texture);
+        self.texture_mapping = TextureMapping::Triplanar;
+        self.texture_scale = tile_size;
+        self
+    }
+    /// Fine surface relief: `strength` 0..1, `scale` pattern cells per meter.
+    pub fn with_detail(mut self, detail: Detail, strength: f32, scale: f32) -> Self {
+        self.detail = detail;
+        self.detail_strength = strength;
+        self.detail_scale = scale;
         self
     }
     pub fn unlit(mut self) -> Self {

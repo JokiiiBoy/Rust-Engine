@@ -1,7 +1,7 @@
 //! wgpu forward renderer.
 
 use crate::camera::Camera;
-use crate::components::{Lighting, MeshRenderer, PointLight, TextureMapping};
+use crate::components::{Detail, Lighting, MeshRenderer, PointLight, TextureMapping};
 use crate::mesh::{Mesh, Vertex};
 use crate::transform::Transform;
 use crate::ui::{Ui, UiVertex};
@@ -169,6 +169,7 @@ struct InstanceRaw {
     color: [f32; 4],
     material: [f32; 4],
     extra: [f32; 4],
+    detail: [f32; 4],
 }
 
 #[repr(C)]
@@ -442,7 +443,7 @@ impl Renderer {
         let instance_attrs = wgpu::vertex_attr_array![
             3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
             7 => Float32x3, 8 => Float32x3, 9 => Float32x3,
-            10 => Float32x4, 11 => Float32x4, 12 => Float32x4
+            10 => Float32x4, 11 => Float32x4, 12 => Float32x4, 14 => Float32x4
         ];
         let buffers = [
             wgpu::VertexBufferLayout {
@@ -1178,8 +1179,14 @@ impl Renderer {
                         m.texture.map_or(0.0, |t| t.0 as f32),
                         match m.texture_mapping {
                             TextureMapping::World => m.texture_scale.max(1e-3),
-                            TextureMapping::Mesh => -m.texture_scale.max(1e-3),
+                            TextureMapping::Mesh | TextureMapping::Triplanar => -m.texture_scale.max(1e-3),
                         },
+                    ],
+                    detail: [
+                        m.detail as u32 as f32,
+                        if m.detail == Detail::None { 0.0 } else { m.detail_strength.max(0.0) },
+                        m.detail_scale.max(1e-3),
+                        (m.texture_mapping == TextureMapping::Triplanar && m.texture.is_some()) as u32 as f32,
                     ],
                 },
             ));

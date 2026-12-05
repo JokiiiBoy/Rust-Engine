@@ -12,6 +12,8 @@ A small, modular 3D game engine written in Rust. Free to use for any game (MIT l
 | **ECS** | Entities & components via [hecs](https://github.com/Ralith/hecs). Any Rust struct can be a component. |
 | **Physics** | Fixed 120 Hz timestep, sphere and box colliders, sort-and-sweep broadphase, sequential-impulse solver with restitution and friction, positional correction (stable stacks), raycasts, contact reporting. Dynamic, static and kinematic bodies. |
 | **Meshes** | Cube, sphere, cylinder, tapered cylinder (frustum/cone), beveled box, plane and tapered-box primitives, arbitrary convex polygons, Wavefront OBJ loading from files or text (`Mesh::parse_obj`, with vertex colors or `.mtl` material colors), and per-vertex colors: build detailed multi-colored models from transformed primitives with `Mesh::append` / `add_box`, rendered in one draw call. |
+| **Sculpting (SDF)** | Build organic models from signed-distance shapes: spheres, ellipsoids, round cones, rounded boxes, capped cones and tori, combined with smooth union, subtraction, intersection and color paint, each with its own blend radius and fbm noise displacement (`sdf::Sculpt`). A multithreaded surface-nets mesher turns the field into a smooth, watertight mesh with gradient normals and blended vertex colors (`Sculpt::mesh(cell)`). |
+| **Surface detail** | Per-material procedural bump detail without tangents or normal maps: `Detail::Noise`, `Fabric`, `Wood`, `Fur`, `Hammered`, or `PerVertex` to pick the pattern per vertex (`mesh::with_detail`), so one mesh can carry cloth, leather, fur and metal (`Material::with_detail(kind, strength, scale)`). Triplanar texturing for sculpted meshes (`with_triplanar_texture`) and heightfield terrain (`Mesh::heightfield`). |
 | **Camera / Input / Time** | Perspective camera, WASD + mouse fly-camera, screen-to-world rays, keyboard & mouse state (`down` / `pressed` / `released`), typed text for text fields, frame timing and FPS. |
 | **Textures** | Texture array with generated mipmaps; per-material textures mapped by mesh UVs or projected in world space (for level geometry), smooth or pixel-art (nearest) filtering; textures can be replaced at runtime (`replace_texture`, e.g. for mods). |
 | **Bloom and grading** | Glow around lights, flames and emissive surfaces; exposure, contrast, saturation and tint grading; animated film grain (`renderer.post`). |
@@ -58,6 +60,22 @@ ctx.renderer.set_palette(&my_256_colors);          // then PostSettings { palett
 ctx.lighting.sky_texture = Some(cloud_texture);   // scrolling cloud sky
 let brick = ctx.renderer.add_texture(&rgba_pixels, 64, 64).unwrap();
 let wall = Material::color(1.0, 1.0, 1.0).with_world_texture(brick, 2.0);
+```
+
+## Sculpting models
+
+```rust
+use rust_engine::prelude::*;
+
+let mut s = Sculpt::new();
+let skin = Vec4::new(0.8, 0.6, 0.5, 1.0);
+s.add(Shape::ellipsoid(Vec3::new(0.10, 0.12, 0.11)), skin);           // head
+s.add(Shape::capsule(Vec3::new(0.0, -0.08, 0.0), Vec3::new(0.0, -0.2, 0.0), 0.05, 0.04), skin).blend(0.03); // neck
+s.subtract(Shape::sphere(0.022)).at(Vec3::new(0.04, 0.02, -0.1)).blend(0.01); // eye socket
+s.add(Shape::rounded_box(Vec3::new(0.3, 0.4, 0.18), 0.05), Vec4::new(0.3, 0.2, 0.15, 1.0)).at(Vec3::new(0.0, -0.45, 0.0))
+    .noise(0.002, 12.0);              // coat
+let mesh = s.mesh(0.006); // cell size in mesh units: smaller = finer
+let coat = Material::color(1.0, 1.0, 1.0).with_detail(Detail::Fabric, 0.5, 40.0);
 ```
 
 ## Using the engine from another project
@@ -129,6 +147,7 @@ src/
 │   ├── shader.wgsl PBR, shadows, point lights, sky, grid pattern, tonemapping
 │   └── ui.wgsl     overlay shader
 ├── physics.rs      rigid bodies, colliders, broadphase, impulse solver, raycasts
+├── sdf.rs          signed-distance sculpting + surface-nets mesher
 ├── mesh.rs         Vertex/Mesh, primitives, OBJ loading, normal generation
 ├── components.rs   MeshRenderer, Material, PointLight, Lighting
 ├── camera.rs       Camera, FlyCamera controller
