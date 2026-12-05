@@ -16,6 +16,8 @@ A small, modular 3D game engine written in Rust. Free to use for any game (MIT l
 | **Textures** | Texture array with generated mipmaps; per-material textures mapped by mesh UVs or projected in world space (for level geometry), smooth or pixel-art (nearest) filtering; textures can be replaced at runtime (`replace_texture`, e.g. for mods). |
 | **Bloom and grading** | Glow around lights, flames and emissive surfaces; exposure, contrast, saturation and tint grading; animated film grain (`renderer.post`). |
 | **Retro look** | Optional low-resolution rendering with chunky upscaling, color quantization with ordered dithering, snapping to a custom palette (e.g. 256 colors) via a 3D lookup table, vignette and scanlines (`renderer.post`), scrolling two-layer cloud skies, distance fog, hard or soft shadows, MSAA on/off. |
+| **Atmosphere** | Lamp halos: every point light glows through the fog, solved analytically along each view ray (`Lighting::light_scatter`). Ground mist that thins with height and drifts in slow patches (`mist_density`, `mist_height`, `mist_base`). |
+| **Ambient occlusion** | Screen-space AO from the depth buffer darkens creases, corners and the ground under objects, fading out with distance and fog (`PostSettings::ao`, `ao_radius`, `ao_distance`; works with MSAA on or off). |
 | **Auras** | `MeshRenderer::aura(mesh, r, g, b, strength)` draws a glowing, pulsing silhouette that shows through walls (rim-lit, additive, drawn after everything else). Copy a character's part transforms onto aura entities to outline them behind cover. |
 | **Collision** | Quake-style convex brushes (boxes, ramps, surf ridges, any plane set) with swept-box traces (the basis for FPS character controllers), ray segments through solids (bullet penetration) and brush→mesh generation. |
 | **UI** | Immediate-mode 2D overlay: solid and gradient rectangles and 8×8 bitmap text (fixed-width or proportional), drawn on top of the 3D scene. |
@@ -48,6 +50,9 @@ ctx.renderer.post = PostSettings { pixel_size: 3, color_levels: 24, dither: 0.6,
 // Or a modern look: glow and grading.
 ctx.renderer.post = PostSettings { bloom: 0.8, bloom_threshold: 0.7, contrast: 1.1, saturation: 0.9, grain: 0.2, ..Default::default() };
 ctx.lighting.fog_density = 0.012;
+ctx.lighting.light_scatter = 0.04; // lamps glow in the fog
+ctx.lighting.mist_density = 0.08; // knee-high ground mist
+ctx.renderer.post.ao = 0.8; // ambient occlusion
 ctx.lighting.soft_shadows = false;
 ctx.renderer.set_palette(&my_256_colors);          // then PostSettings { palette: true, .. }
 ctx.lighting.sky_texture = Some(cloud_texture);   // scrolling cloud sky

@@ -173,3 +173,75 @@ fn bloom_glows_around_bright_objects_and_grading_desaturates() {
     let p = renderer.render_to_image(&world, &camera, &dark).get_pixel(48, 48).0;
     assert!((p[0] as i32 - p[1] as i32).abs() < 4 && (p[1] as i32 - p[2] as i32).abs() < 4, "grey: {p:?}");
 }
+
+#[test]
+fn point_lights_glow_through_the_fog() {
+    let Ok(mut renderer) = Renderer::new_headless(48, 48) else { return };
+    let cube = renderer.add_mesh(&Mesh::cube());
+    let mut world = World::new();
+    // A black backdrop with a lamp hanging between it and the camera.
+    world.spawn((Transform::from_xyz(0.0, 0.0, -30.0).with_uniform_scale(40.0), MeshRenderer::new(cube, Material::color(0.0, 0.0, 0.0).unlit())));
+    world.spawn((Transform::from_xyz(0.0, 0.0, -6.0), PointLight { color: Vec3::new(1.0, 0.5, 0.1), intensity: 20.0, range: 12.0 }));
+    let camera = Camera::default();
+    let clear = Lighting { light_scatter: 0.0, ..Default::default() };
+    let hazy = Lighting { light_scatter: 0.08, ..Default::default() };
+    let before = renderer.render_to_image(&world, &camera, &clear).get_pixel(24, 24).0;
+    let after = renderer.render_to_image(&world, &camera, &hazy).get_pixel(24, 24).0;
+    assert!(before[0] < 10, "{before:?}");
+    assert!(after[0] > 120 && after[0] > after[2] + 60, "{after:?}");
+    // The halo fades with the distance from the lamp on screen.
+    let edge = renderer.render_to_image(&world, &camera, &hazy).get_pixel(2, 2).0;
+    assert!(edge[0] + 40 < after[0], "{edge:?} vs {after:?}");
+}
+
+#[test]
+fn ground_mist_is_thick_low_and_thin_high() {
+    let Ok(mut renderer) = Renderer::new_headless(32, 64) else { return };
+    let cube = renderer.add_mesh(&Mesh::cube());
+    let mut world = World::new();
+    // A tall black wall 20 m away; the mist sits on y = 0.
+    world.spawn((Transform::from_xyz(0.0, 0.0, -20.0).with_scale(Vec3::new(40.0, 60.0, 1.0)), MeshRenderer::new(cube, Material::color(0.0, 0.0, 0.0).unlit())));
+    let camera = Camera { position: Vec3::new(0.0, 0.5, 0.0), ..Default::default() };
+    let mist = Lighting { fog_color: Vec3::new(1.0, 1.0, 1.0), mist_density: 0.4, mist_height: 1.0, mist_base: 0.0, ..Default::default() };
+    let img = renderer.render_to_image(&world, &camera, &mist);
+    let low = img.get_pixel(16, 60).0;
+    let high = img.get_pixel(16, 4).0;
+    assert!(low[0] > 120, "{low:?}");
+    assert!(high[0] + 60 < low[0], "{high:?} vs {low:?}");
+}
+
+fn crease_scene(renderer: &mut Renderer) -> (World, Camera) {
+    let cube = renderer.add_mesh(&Mesh::cube());
+    let mut world = World::new();
+    let white = Material::color(0.8, 0.8, 0.8);
+    world.spawn((Transform::from_xyz(0.0, -0.5, 0.0).with_scale(Vec3::new(20.0, 1.0, 20.0)), MeshRenderer::new(cube, white)));
+    world.spawn((Transform::from_xyz(0.0, 0.0, -3.0).with_scale(Vec3::new(20.0, 6.0, 1.0)), MeshRenderer::new(cube, white)));
+    let mut camera = Camera { position: Vec3::new(0.0, 1.5, 2.0), ..Default::default() };
+    camera.look_at(Vec3::new(0.0, 0.0, -2.5));
+    (world, camera)
+}
+
+fn crease_brightness(msaa: bool, ao: f32) -> Option<(f32, f32)> {
+    let config = RendererConfig { msaa, ..Default::default() };
+    let mut renderer = Renderer::new_headless_with_config(64, 64, config).ok()?;
+    let (world, camera) = crease_scene(&mut renderer);
+    // Grading forces the post pass on, so both renders go through it.
+    renderer.post = PostSettings { ao, ao_radius: 0.8, exposure: 1.001, ..Default::default() };
+    let lighting = Lighting { shadows: false, ..Default::default() };
+    let img = renderer.render_to_image(&world, &camera, &lighting);
+    let luma = |x: u32, y: u32| img.get_pixel(x, y).0[..3].iter().map(|&c| c as f32).sum::<f32>();
+    // Find the crease: the row where the floor meets the wall, darkest with AO.
+    let crease = (8..56).map(|y| luma(32, y)).fold(f32::MAX, f32::min);
+    let open = luma(32, 60);
+    Some((crease, open))
+}
+
+#[test]
+fn ambient_occlusion_darkens_creases() {
+    for msaa in [false, true] {
+        let (Some((plain, plain_open)), Some((shaded, shaded_open))) = (crease_brightness(msaa, 0.0), crease_brightness(msaa, 1.0)) else { return };
+        assert!(shaded + 30.0 < plain, "msaa {msaa}: crease {shaded} vs {plain}");
+        // Open floor near the camera is left almost alone.
+        assert!((shaded_open - plain_open).abs() < 25.0, "msaa {msaa}: open floor {shaded_open} vs {plain_open}");
+    }
+}

@@ -24,6 +24,7 @@ struct Lights {
     sky_horizon: vec4<f32>,
     fog: vec4<f32>,           // rgb = color, w = density (0 = off)
     sky: vec4<f32>,           // x = cloud texture layer (0 = none), y = scroll speed, z = time, w = scale
+    atmos: vec4<f32>,         // x = point light scattering, y = mist density, z = mist height, w = mist base
     counts: vec4<u32>,        // x = point light count, y = soft shadows
     points: array<PointLight, 32>,
 };
@@ -157,6 +158,81 @@ fn fog_factor(dist: f32) -> f32 {
     return 1.0 - exp(-d * d);
 }
 
+fn noise_hash(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(0.1031, 0.1030));
+    let r = q + dot(q, q.yx + 33.33);
+    return fract((r.x + r.y) * r.x);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = noise_hash(i);
+    let b = noise_hash(i + vec2<f32>(1.0, 0.0));
+    let c = noise_hash(i + vec2<f32>(0.0, 1.0));
+    let d = noise_hash(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Ground mist: fog whose density falls off exponentially with height above
+// `atmos.w`, integrated analytically along the view ray, with slowly drifting
+// patches. Returns the fraction of the ray's light replaced by mist.
+fn mist_factor(origin: vec3<f32>, to: vec3<f32>) -> f32 {
+    let density = lights.atmos.y;
+    if density <= 0.0 {
+        return 0.0;
+    }
+    let h = max(lights.atmos.z, 0.05);
+    let len = distance(origin, to);
+    let y0 = (origin.y - lights.atmos.w) / h;
+    let y1 = (to.y - lights.atmos.w) / h;
+    let dy = y1 - y0;
+    var depth = exp(-y0) * len;
+    if abs(dy) > 1e-3 {
+        depth = (exp(-y0) - exp(-y1)) / dy * len;
+    }
+    let t = lights.sky.z * 0.04;
+    let drift = value_noise(to.xz * 0.09 + vec2<f32>(t, t * 0.7)) * 0.7 + value_noise(to.xz * 0.23 - vec2<f32>(t * 1.3, t * 0.4)) * 0.3;
+    return 1.0 - exp(-density * depth * (0.45 + drift * 1.1));
+}
+
+// Light from the point lights scattered toward the camera by the fog between
+// the camera and `len` meters along `dir`: a glowing halo around every lamp.
+// Integral of 1 / (r^2 + 0.25) along the ray, solved analytically per light.
+fn light_scatter(origin: vec3<f32>, dir: vec3<f32>, len: f32) -> vec3<f32> {
+    let strength = lights.atmos.x;
+    if strength <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    var sum = vec3<f32>(0.0);
+    let count = min(lights.counts.x, MAX_POINT_LIGHTS);
+    for (var i = 0u; i < count; i++) {
+        let light = lights.points[i];
+        let rel = light.position.xyz - origin;
+        let b = dot(rel, dir);
+        let h2 = max(dot(rel, rel) - b * b, 0.0) + 0.25;
+        let h = sqrt(h2);
+        let range = light.position.w;
+        let window = clamp(1.0 - pow(h / range, 4.0), 0.0, 1.0);
+        let integral = (atan((len - b) / h) + atan(b / h)) / h;
+        // A lamp carried by the viewer would just wash out the whole screen.
+        let near = smoothstep(1.5, 4.0, length(rel));
+        sum += light.color.rgb * integral * window * window * near;
+    }
+    let s = sum * strength;
+    return vec3<f32>(1.0) - exp(-s);
+}
+
+// Distance fog, ground mist and lamp halos applied to a tonemapped color.
+fn atmosphere(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+    let eye = camera.position.xyz;
+    let dist = distance(eye, world_pos);
+    let fogged = 1.0 - (1.0 - fog_factor(dist)) * (1.0 - mist_factor(eye, world_pos));
+    let halo = light_scatter(eye, (world_pos - eye) / max(dist, 1e-4), dist);
+    return mix(color, lights.fog.rgb, fogged) + halo;
+}
+
 fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
     return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - cos_theta, 5.0);
 }
@@ -231,9 +307,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let texel = textureSample(textures, texture_sampler, tex_uv, i32(in.extra.z + 0.5));
     var albedo = in.color.rgb * texel.rgb;
     albedo = albedo * (1.0 - in.extra.x * (grid.x * 0.45 + grid.y * 0.08));
-    let fog_amount = fog_factor(distance(camera.position.xyz, in.world_pos));
     if in.material.w > 0.5 {
-        return vec4<f32>(mix(albedo, lights.fog.rgb, fog_amount), 1.0);
+        return vec4<f32>(atmosphere(albedo, in.world_pos), 1.0);
     }
     let n = normalize(in.normal);
     let v = normalize(camera.position.xyz - in.world_pos);
@@ -269,7 +344,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     color += kd * hemi * albedo * lights.ambient_sky.w + f_amb * env;
     color += albedo * in.material.z;
 
-    return vec4<f32>(mix(aces(color), lights.fog.rgb, fog_amount), 1.0);
+    return vec4<f32>(atmosphere(aces(color), in.world_pos), 1.0);
 }
 
 // ---- Sky: fullscreen triangle drawn at the far plane ----
@@ -308,5 +383,9 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     // Haze the horizon into the fog color.
     let haze = pow(1.0 - abs(dir.y), 6.0) * min(lights.fog.w * 40.0, 1.0);
     color = mix(min(color, vec3<f32>(1.0)), lights.fog.rgb, haze);
+    // Mist and lamp halos out to a distant backdrop.
+    let far_pos = camera.position.xyz + dir * 90.0;
+    color = mix(color, lights.fog.rgb, mist_factor(camera.position.xyz, far_pos));
+    color += light_scatter(camera.position.xyz, dir, 90.0);
     return vec4<f32>(color, 1.0);
 }

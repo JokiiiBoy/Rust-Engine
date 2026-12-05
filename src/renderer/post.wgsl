@@ -10,6 +10,10 @@ struct Post {
     grade: vec4<f32>,  // x = exposure, y = contrast, z = saturation, w = grain
     bloom: vec4<f32>,  // x = strength, y = threshold, z = radius (fraction of height), w = time
     tint: vec4<f32>,   // xyz = color multiplier
+    ao: vec4<f32>,     // x = strength (0 = off), y = radius, z = fade distance, w = fog density
+    eye: vec4<f32>,    // xyz = camera position
+    inv_view_proj: mat4x4<f32>,
+    view_proj: mat4x4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> post: Post;
@@ -17,6 +21,8 @@ struct Post {
 @group(0) @binding(2) var scene_sampler: sampler;
 @group(0) @binding(3) var palette_lut: texture_3d<f32>;
 @group(0) @binding(4) var linear_sampler: sampler;
+// The type is filled in at load time (multisampled with MSAA on).
+@group(0) @binding(5) var depth_tex: DEPTH_TEXTURE;
 
 struct Out {
     @builtin(position) clip: vec4<f32>,
@@ -75,9 +81,86 @@ fn bloom_at(uv: vec2<f32>) -> vec3<f32> {
     return sum / weight;
 }
 
+fn depth_at(uv: vec2<f32>) -> f32 {
+    let dim = vec2<i32>(post.size.xy);
+    let px = clamp(vec2<i32>(uv * post.size.xy), vec2<i32>(0), dim - 1);
+    return textureLoad(depth_tex, px, 0);
+}
+
+fn world_at(uv: vec2<f32>, depth: f32) -> vec3<f32> {
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    let p = post.inv_view_proj * ndc;
+    return p.xyz / p.w;
+}
+
+// Screen-space ambient occlusion: samples a hemisphere around the surface
+// point and counts how many samples end up behind the depth buffer.
+fn ambient_occlusion(uv: vec2<f32>) -> f32 {
+    let d = depth_at(uv);
+    if d >= 1.0 {
+        return 1.0;
+    }
+    let p = world_at(uv, d);
+    let eye = post.eye.xyz;
+    let dist = distance(eye, p);
+    let fade = (1.0 - smoothstep(post.ao.z * 0.6, post.ao.z, dist)) * exp(-pow(dist * post.ao.w, 2.0));
+    if fade <= 0.01 {
+        return 1.0;
+    }
+    // Normal from the neighbours, taking the flatter side to avoid seams at edges.
+    let texel = 1.0 / post.size.xy;
+    let pr = world_at(uv + vec2<f32>(texel.x, 0.0), depth_at(uv + vec2<f32>(texel.x, 0.0)));
+    let pl = world_at(uv - vec2<f32>(texel.x, 0.0), depth_at(uv - vec2<f32>(texel.x, 0.0)));
+    let pd = world_at(uv + vec2<f32>(0.0, texel.y), depth_at(uv + vec2<f32>(0.0, texel.y)));
+    let pu = world_at(uv - vec2<f32>(0.0, texel.y), depth_at(uv - vec2<f32>(0.0, texel.y)));
+    let dx = select(p - pl, pr - p, distance(pr, p) < distance(pl, p));
+    let dy = select(p - pu, pd - p, distance(pd, p) < distance(pu, p));
+    var n = normalize(cross(dx, dy));
+    if dot(n, eye - p) < 0.0 {
+        n = -n;
+    }
+    let radius = post.ao.y;
+    let px = vec2<i32>(floor(uv * post.size.xy));
+    let spin = (BAYER[(px.y & 3) * 4 + (px.x & 3)] + hash(uv * 811.0) * 0.5) / 16.0 * 6.2831853;
+    var occlusion = 0.0;
+    let samples = 16;
+    for (var i = 0; i < samples; i = i + 1) {
+        let fi = (f32(i) + 0.5) / f32(samples);
+        // Spiral over the sphere, rotated per pixel, flipped into the hemisphere.
+        let z = 1.0 - 2.0 * fi;
+        let r = sqrt(max(1.0 - z * z, 0.0));
+        let a = f32(i) * 2.3999632 + spin;
+        var dir = vec3<f32>(cos(a) * r, z, sin(a) * r);
+        if dot(dir, n) < 0.0 {
+            dir = -dir;
+        }
+        let scale = radius * mix(0.15, 1.0, fi * fi);
+        let q = p + (dir + n * 0.1) * scale;
+        let clip = post.view_proj * vec4<f32>(q, 1.0);
+        if clip.w <= 0.0 {
+            continue;
+        }
+        let suv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
+        if any(suv < vec2<f32>(0.0)) || any(suv > vec2<f32>(1.0)) {
+            continue;
+        }
+        let sd = depth_at(suv);
+        let scene = world_at(suv, sd);
+        if distance(eye, scene) < distance(eye, q) - 0.02 * scale {
+            // Ignore occluders far in front (a pole in front of a wall).
+            occlusion += smoothstep(0.0, 1.0, radius / max(distance(p, scene), 1e-3) * 0.5);
+        }
+    }
+    let ao = 1.0 - occlusion / f32(samples);
+    return mix(1.0, ao * ao, post.ao.x * fade);
+}
+
 @fragment
 fn fs_post(in: Out) -> @location(0) vec4<f32> {
     var lin = textureSample(scene, scene_sampler, in.uv).rgb;
+    if post.ao.x > 0.0 {
+        lin = lin * ambient_occlusion(in.uv);
+    }
     if post.bloom.x > 0.0 {
         lin = lin + bloom_at(in.uv) * post.bloom.x;
     }

@@ -69,6 +69,13 @@ pub struct PostSettings {
     pub tint: [f32; 3],
     /// Animated film grain strength, 0..1.
     pub grain: f32,
+    /// Screen-space ambient occlusion: darkens creases, corners and the
+    /// ground under objects, 0..1 (0 = off).
+    pub ao: f32,
+    /// How far (in meters) occluders are searched for around each point.
+    pub ao_radius: f32,
+    /// Distance from the camera at which the occlusion has faded out.
+    pub ao_distance: f32,
 }
 
 impl Default for PostSettings {
@@ -88,6 +95,9 @@ impl Default for PostSettings {
             saturation: 1.0,
             tint: [1.0, 1.0, 1.0],
             grain: 0.0,
+            ao: 0.0,
+            ao_radius: 0.6,
+            ao_distance: 35.0,
         }
     }
 }
@@ -101,6 +111,7 @@ impl PostSettings {
             || self.palette
             || self.bloom > 0.0
             || self.grain > 0.0
+            || self.ao > 0.0
             || self.exposure != 1.0
             || self.contrast != 1.0
             || self.saturation != 1.0
@@ -137,6 +148,8 @@ struct PostTargets {
     bind_group: wgpu::BindGroup,
 }
 pub const MAX_POINT_LIGHTS: usize = 32;
+/// Post uniform: 8 vec4s of settings, then the inverse and forward view-projection.
+const POST_UNIFORM_FLOATS: usize = 64;
 
 /// Handle to a mesh uploaded with [`Renderer::add_mesh`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -185,6 +198,7 @@ struct LightsUniform {
     sky_horizon: [f32; 4],
     fog: [f32; 4],
     sky: [f32; 4],
+    atmos: [f32; 4],
     counts: [u32; 4],
     points: [PointLightRaw; MAX_POINT_LIGHTS],
 }
@@ -699,7 +713,11 @@ impl Renderer {
         // ---- retro post-processing ----
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("post.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("post.wgsl")
+                    .replace("DEPTH_TEXTURE", if sample_count > 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" })
+                    .into(),
+            ),
         });
         let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("post layout"),
@@ -737,6 +755,16 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: sample_count > 1,
+                    },
+                    count: None,
+                },
             ],
         });
         let palette_lut = device.create_texture(&wgpu::TextureDescriptor {
@@ -772,7 +800,7 @@ impl Renderer {
         });
         let post_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("post uniform"),
-            size: 96,
+            size: POST_UNIFORM_FLOATS as u64 * 4,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -893,7 +921,7 @@ impl Renderer {
                     sample_count: samples,
                     dimension: wgpu::TextureDimension::D2,
                     format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
                 .create_view(&Default::default())
@@ -1092,6 +1120,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.post_sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.palette_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.post_linear_sampler) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&depth_view) },
             ],
         });
         self.post_targets = Some(PostTargets { size, color_view, depth_view, msaa_view, bind_group });
@@ -1234,6 +1263,12 @@ impl Renderer {
                 self.start.elapsed().as_secs_f32(),
                 lighting.sky_scale.max(0.01),
             ],
+            atmos: [
+                lighting.light_scatter.max(0.0),
+                lighting.mist_density.max(0.0),
+                lighting.mist_height.max(0.05),
+                lighting.mist_base,
+            ],
             counts: [count as u32, lighting.soft_shadows as u32, 0, 0],
             points,
         };
@@ -1276,7 +1311,8 @@ impl Renderer {
             self.ensure_post_targets();
             let t = self.post_targets.as_ref().unwrap();
             let p = self.post;
-            let data = [
+            let mut data = [0.0f32; POST_UNIFORM_FLOATS];
+            let head = [
                 p.color_levels as f32,
                 p.dither.clamp(0.0, 1.0),
                 p.vignette.clamp(0.0, 1.0),
@@ -1301,7 +1337,18 @@ impl Renderer {
                 p.tint[1].max(0.0),
                 p.tint[2].max(0.0),
                 0.0,
+                p.ao.clamp(0.0, 1.0),
+                p.ao_radius.max(0.01),
+                p.ao_distance.max(0.1),
+                lighting.fog_density.max(0.0),
+                camera.position.x,
+                camera.position.y,
+                camera.position.z,
+                0.0,
             ];
+            data[..head.len()].copy_from_slice(&head);
+            data[32..48].copy_from_slice(&view_proj.inverse().to_cols_array());
+            data[48..64].copy_from_slice(&view_proj.to_cols_array());
             self.queue.write_buffer(&self.post_uniform, 0, bytemuck::cast_slice(&data));
         } else {
             self.post_targets = None;
@@ -1328,7 +1375,11 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    // Kept for the ambient occlusion in the post pass.
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: if post && self.post.ao > 0.0 { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                    }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,

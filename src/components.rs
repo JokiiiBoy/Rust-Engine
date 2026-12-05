@@ -165,6 +165,16 @@ pub struct Lighting {
     pub sky_scroll: f32,
     /// Cloud texture repeats across the sky.
     pub sky_scale: f32,
+    /// Point lights glow through the fog: a halo around every lamp, scaled
+    /// by this (0 = off; around 0.02-0.08 for a misty night).
+    pub light_scatter: f32,
+    /// Ground mist density per meter at `mist_base` (0 = off). Drifts slowly
+    /// in patches and thins out with height.
+    pub mist_density: f32,
+    /// Height over which the mist thins out by a factor of e.
+    pub mist_height: f32,
+    /// World height where the mist is densest (usually the ground).
+    pub mist_base: f32,
 }
 
 impl Default for Lighting {
@@ -186,6 +196,10 @@ impl Default for Lighting {
             sky_texture: None,
             sky_scroll: 0.02,
             sky_scale: 0.5,
+            light_scatter: 0.0,
+            mist_density: 0.0,
+            mist_height: 1.5,
+            mist_base: 0.0,
         }
     }
 }
