@@ -253,11 +253,18 @@ fn sample_cascade(i: u32, uv: vec2<f32>, depth_ref: f32) -> f32 {
     // of about one texel so edges never alias.
     let penumbra = gap * 0.018 / (2.0 * extent);
     let radius = clamp(penumbra, 1.2 * texel, 9.0 * texel);
-    var sum = 0.0;
-    for (var k = 0; k < 16; k++) {
-        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vogel(k, 16, shadow_spin + 1.3) * radius, i32(i), depth_ref);
+    // Deep inside a shadow (every search tap blocked, over a wider area
+    // than the filter) the answer is already known.
+    if blockers > 7.5 && radius < search * 0.8 {
+        return 0.0;
     }
-    return sum / 16.0;
+    // Fewer taps in the far cascades, where a texel covers more ground.
+    let taps = select(8, 16, i == 0u);
+    var sum = 0.0;
+    for (var k = 0; k < taps; k++) {
+        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vogel(k, taps, shadow_spin + 1.3) * radius, i32(i), depth_ref);
+    }
+    return sum / f32(taps);
 }
 
 // Projects into cascade i: xy = shadow-map uv, z = compare depth, w = how far

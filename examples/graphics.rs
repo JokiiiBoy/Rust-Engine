@@ -12,10 +12,11 @@
 //! Controls: hold right mouse to look, WASD fly, Space/Q up/down, Shift
 //! faster. T pauses the clock, [ and ] scrub the time of day, C toggles the
 //! camera tour, 1-0 toggle effects, H hides the panel, F11 or Alt+Enter
-//! toggles fullscreen (or start with --fullscreen), Esc quits.
+//! toggles fullscreen (or start with --fullscreen), L toggles performance
+//! mode (or start with --fast), Esc quits.
 //!
 //! Headless screenshots:
-//! cargo run --release --example graphics -- --shot out.png [--time 17.5] [--view 0-3] [--size 1600x900] [--cam x,y,z,tx,ty,tz]
+//! cargo run --release --example graphics -- --shot out.png [--time 17.5] [--view 0-3] [--size 1600x900] [--cam x,y,z,tx,ty,tz] [--bench 20]
 
 use rust_engine::prelude::*;
 use rust_engine::sdf::fbm;
@@ -117,7 +118,7 @@ fn stone() -> Vec4 {
 }
 
 /// A weathered column, broken off at `height`.
-fn column(height: f32, seed: u32) -> Mesh {
+fn column(height: f32, seed: u32) -> Sculpt {
     let mut s = Sculpt::new();
     s.add(Shape::rounded_box(Vec3::new(1.3, 0.35, 1.3), 0.06), stone()).at(Vec3::new(0.0, 0.175, 0.0));
     s.add(Shape::cylinder(height, 0.46, 0.4, 0.04), stone()).at(Vec3::new(0.0, 0.3 + height * 0.5, 0.0)).blend(0.12).noise(0.025, 3.0);
@@ -137,11 +138,11 @@ fn column(height: f32, seed: u32) -> Mesh {
         let a = k as f32 / 10.0 * std::f32::consts::TAU;
         s.subtract(Shape::capsule(Vec3::new(0.0, 0.5, 0.0), Vec3::new(0.0, height, 0.0), 0.06, 0.05)).at(Vec3::new(a.cos() * 0.47, 0.0, a.sin() * 0.47)).blend(0.03);
     }
-    s.mesh(0.06)
+    s
 }
 
 /// A round arch: two piers and a half ring, with a keystone.
-fn arch() -> Mesh {
+fn arch() -> Sculpt {
     let mut s = Sculpt::new();
     for x in [-2.2f32, 2.2] {
         s.add(Shape::rounded_box(Vec3::new(0.9, 4.0, 1.0), 0.06), stone()).at(Vec3::new(x, 2.0, 0.0)).noise(0.03, 2.0);
@@ -160,7 +161,7 @@ fn arch() -> Mesh {
     for x in [-2.2f32, 2.2] {
         s.paint(Shape::ellipsoid(Vec3::new(1.0, 0.8, 1.0)), srgb(0.45, 0.52, 0.32)).at(Vec3::new(x, 0.0, 0.0)).noise(0.25, 2.5);
     }
-    s.mesh(0.07)
+    s
 }
 
 /// A tiny RGBA painter for procedural foliage textures: soft-edged strokes
@@ -368,7 +369,7 @@ fn sphere_dir(seed: u32) -> Vec3 {
 
 /// A pine: the trunk (sculpted), and whorls of needle boughs on cards
 /// (drawn with the needle texture). Returns (trunk, boughs).
-fn pine(seed: u32) -> (Mesh, Mesh) {
+fn pine(seed: u32, lod: bool) -> (Mesh, Mesh) {
     let mut s = Sculpt::new();
     let bark = srgb(0.9, 0.88, 0.86);
     let h = 8.0 + hash(seed) * 4.0;
@@ -379,13 +380,13 @@ fn pine(seed: u32) -> (Mesh, Mesh) {
         s.add(Shape::capsule(Vec3::new(0.0, 0.6, 0.0), Vec3::new(a.cos(), -0.3, a.sin()) * 0.75, 0.16, 0.05), bark).blend(0.25).noise(0.02, 6.0);
     }
     // Dead branch stubs on the bare lower trunk.
-    for b in 0..7u32 {
+    for b in 0..if lod { 0 } else { 7u32 } {
         let y = 0.9 + hash(seed * 13 + b) * 1.2;
         let a = hash(seed * 17 + b) * std::f32::consts::TAU;
         let d = Vec3::new(a.cos(), -0.15, a.sin());
         s.add(Shape::capsule(Vec3::new(0.0, y, 0.0), Vec3::new(0.0, y, 0.0) + d * (0.4 + hash(seed + b) * 0.5), 0.06, 0.035), srgb(0.6, 0.58, 0.55)).blend(0.04);
     }
-    let trunk = s.mesh(0.06);
+    let trunk = s.mesh(if lod { 0.2 } else { 0.06 });
 
     let mut m = Mesh::default();
     let whorls = 14;
@@ -406,9 +407,11 @@ fn pine(seed: u32) -> (Mesh, Mesh) {
             let normal = d + Vec3::Y * 0.7;
             let inner = (Vec4::splat(0.55) * shade).with_w(1.0);
             let outer = (Vec4::ONE * (shade * 1.05)).with_w(1.0);
-            // A flat bough and two tilted ones around it for volume.
-            for tilt in [0.0f32, 0.9, -0.9] {
-                let up = Quat::from_axis_angle(d, tilt) * side * len * 0.36;
+            // A flat bough and two tilted ones around it for volume (far
+            // away, two crossed ones a little wider).
+            let tilts: &[f32] = if lod { &[0.55, -0.55] } else { &[0.0, 0.9, -0.9] };
+            for &tilt in tilts {
+                let up = Quat::from_axis_angle(d, tilt) * side * len * if lod { 0.42 } else { 0.36 };
                 card(&mut m, root + d * len * 0.5, d * len * 0.5, up, normal, inner, outer);
             }
         }
@@ -733,6 +736,22 @@ struct Scene {
     water: Entity,
 }
 
+/// Upload a sculpt as a fine mesh, with a coarse one drawn beyond `far` meters.
+fn sculpt_lod(renderer: &mut Renderer, s: &Sculpt, fine: f32, coarse: f32, far: f32) -> MeshHandle {
+    let full = renderer.add_mesh(&s.mesh(fine));
+    let low = renderer.add_mesh(&s.mesh(coarse));
+    renderer.set_lod(full, Some(low), far);
+    full
+}
+
+/// Upload a mesh with a simpler stand-in beyond `far` meters.
+fn mesh_lod(renderer: &mut Renderer, full: &Mesh, low: &Mesh, far: f32) -> MeshHandle {
+    let a = renderer.add_mesh(full);
+    let b = renderer.add_mesh(low);
+    renderer.set_lod(a, Some(b), far);
+    a
+}
+
 fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     let terrain = renderer.add_mesh(&terrain_mesh());
     // Ground layers, in order: sand, meadow soil, rock.
@@ -767,10 +786,10 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     // The ruins on the headland.
     let ruin_center = Vec3::new(24.0, 0.0, 6.0);
     let ground = |x: f32, z: f32| Vec3::new(x, height(x, z) - 0.15, z);
-    let arch_mesh = renderer.add_mesh(&arch());
+    let arch_mesh = sculpt_lod(renderer, &arch(), 0.07, 0.16, 45.0);
     let at = ruin_center + Vec3::new(0.0, 0.0, -5.0);
     world.spawn((Transform::from_translation(ground(at.x, at.z)).with_rotation(Quat::from_rotation_y(0.35)), MeshRenderer::new(arch_mesh, stone_mat)));
-    let columns: Vec<MeshHandle> = (0..4).map(|i| renderer.add_mesh(&column(2.5 + i as f32 * 1.3, i))).collect();
+    let columns: Vec<MeshHandle> = (0..4).map(|i| sculpt_lod(renderer, &column(2.5 + i as f32 * 1.3, i), 0.06, 0.14, 45.0)).collect();
     for k in 0..9 {
         let a = k as f32 / 9.0 * std::f32::consts::TAU + 0.2;
         let p = ruin_center + Vec3::new(a.cos() * 7.5, 0.0, a.sin() * 7.5);
@@ -786,7 +805,7 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     }
     // Stretches of the old wall around the ring of columns, and the floor.
     for (k, (a, len, h)) in [(0.35f32, 6.5f32, 3.2f32), (1.35, 4.5, 2.2), (5.4, 3.5, 1.5)].iter().enumerate() {
-        let wall = renderer.add_mesh(&ruined_wall(k as u32 + 3, *len, *h));
+        let wall = sculpt_lod(renderer, &ruined_wall(k as u32 + 3, *len, *h), 0.055, 0.14, 40.0);
         let p = ruin_center + Vec3::new(a.cos() * 9.6, 0.0, a.sin() * 9.6);
         let rot = Quat::from_rotation_y(-a - std::f32::consts::FRAC_PI_2);
         world.spawn((Transform::from_translation(ground(p.x, p.z) + Vec3::Y * 0.05).with_rotation(rot), MeshRenderer::new(wall, stone_mat)));
@@ -841,21 +860,29 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     };
     let pines: Vec<(MeshHandle, MeshHandle)> = (0..4)
         .map(|i| {
-            let (t, b) = pine(i + 1);
-            (renderer.add_mesh(&t), renderer.add_mesh(&b))
+            let (t, b) = pine(i + 1, false);
+            let (lt, lb) = pine(i + 1, true);
+            (mesh_lod(renderer, &t, &lt, 40.0), mesh_lod(renderer, &b, &lb, 55.0))
         })
         .collect();
     let leafy: Vec<(MeshHandle, MeshHandle)> = (0..4)
         .map(|i| {
-            let (t, b) = broadleaf(i + 7);
-            (renderer.add_mesh(&t), renderer.add_mesh(&b))
+            let (t, b) = broadleaf(i + 7, false);
+            let (lt, lb) = broadleaf(i + 7, true);
+            (mesh_lod(renderer, &t, &lt, 40.0), mesh_lod(renderer, &b, &lb, 55.0))
         })
         .collect();
-    let boulders: Vec<MeshHandle> = (0..5).map(|i| renderer.add_mesh(&rock(i + 1, 0.085))).collect();
     let pebbles: Vec<MeshHandle> = (0..5).map(|i| renderer.add_mesh(&rock(i + 1, 0.3))).collect();
-    let outcrops: Vec<MeshHandle> = (0..3).map(|i| renderer.add_mesh(&outcrop(i + 1))).collect();
-    let logs: Vec<MeshHandle> = (0..2).map(|i| renderer.add_mesh(&log(i + 1))).collect();
-    let stumps: Vec<MeshHandle> = (0..2).map(|i| renderer.add_mesh(&stump(i + 1))).collect();
+    let boulders: Vec<MeshHandle> = (0..5)
+        .map(|i| {
+            let full = renderer.add_mesh(&rock(i + 1, 0.085));
+            renderer.set_lod(full, Some(pebbles[i as usize]), 30.0);
+            full
+        })
+        .collect();
+    let outcrops: Vec<MeshHandle> = (0..3).map(|i| sculpt_lod(renderer, &outcrop(i + 1), 0.1, 0.3, 50.0)).collect();
+    let logs: Vec<MeshHandle> = (0..2).map(|i| sculpt_lod(renderer, &log(i + 1), 0.05, 0.15, 30.0)).collect();
+    let stumps: Vec<MeshHandle> = (0..2).map(|i| sculpt_lod(renderer, &stump(i + 1), 0.035, 0.12, 25.0)).collect();
     let mut woods_spots = Vec::new();
     let bark = textured(bark_tex, 1.1, 0.035, 0.92);
     let mut placed = 0;
@@ -920,8 +947,9 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     let ferns: Vec<MeshHandle> = (0..3).map(|i| renderer.add_mesh(&fern(i + 3))).collect();
     let bushes: Vec<(MeshHandle, MeshHandle)> = (0..3)
         .map(|i| {
-            let (st, lv) = bush(i + 5);
-            (renderer.add_mesh(&st), renderer.add_mesh(&lv))
+            let (st, lv) = bush(i + 5, false);
+            let (lst, llv) = bush(i + 5, true);
+            (mesh_lod(renderer, &st, &lst, 30.0), mesh_lod(renderer, &lv, &llv, 40.0))
         })
         .collect();
     let fern_mat = foliage(fern_tex, 0.6, 0.4).with_roughness(0.9);
@@ -1108,18 +1136,21 @@ struct Effects {
     mist: bool,
     reflections: bool,
     clouds: bool,
+    /// Performance mode: two shadow cascades, no ambient occlusion, water
+    /// reflections or light shafts.
+    fast: bool,
 }
 
 impl Default for Effects {
     fn default() -> Self {
-        Self { cascades: true, physical_sky: true, shafts: true, dof: false, ao: true, bloom: true, waves: true, mist: true, reflections: true, clouds: true }
+        Self { cascades: true, physical_sky: true, shafts: true, dof: false, ao: true, bloom: true, waves: true, mist: true, reflections: true, clouds: true, fast: false }
     }
 }
 
 fn apply(fx: &Effects, hours: f32, lighting: &mut Lighting, post: &mut PostSettings, world: &mut World, scene: &Scene) {
     let mut l = Lighting { shadow_extent: 110.0, ..Default::default() };
     l.set_time_of_day(hours);
-    l.shadow_cascades = if fx.cascades { 4 } else { 1 };
+    l.shadow_cascades = if !fx.cascades { 1 } else if fx.fast { 2 } else { 4 };
     if !fx.cascades {
         l.shadow_extent = 40.0;
     }
@@ -1143,11 +1174,11 @@ fn apply(fx: &Effects, hours: f32, lighting: &mut Lighting, post: &mut PostSetti
         bloom: if fx.bloom { 0.55 } else { 0.0 },
         bloom_threshold: 0.78,
         bloom_radius: 0.02,
-        ao: if fx.ao { 0.75 } else { 0.0 },
+        ao: if fx.ao && !fx.fast { 0.75 } else { 0.0 },
         ao_radius: 0.8,
         ao_distance: 60.0,
-        sun_shafts: if fx.shafts { 1.0 } else { 0.0 },
-        reflections: if fx.reflections { 0.9 } else { 0.0 },
+        sun_shafts: if fx.shafts && !fx.fast { 1.0 } else { 0.0 },
+        reflections: if fx.reflections && !fx.fast { 0.9 } else { 0.0 },
         dof: if fx.dof { 0.007 } else { 0.0 },
         dof_focus: 0.0,
         dof_range: 14.0,
@@ -1221,7 +1252,8 @@ impl Game for Demo {
         if input.key_pressed(KeyCode::KeyH) {
             self.show_panel = !self.show_panel;
         }
-        let toggles: [(KeyCode, &mut bool); 10] = [
+        let toggles: [(KeyCode, &mut bool); 11] = [
+            (KeyCode::KeyL, &mut self.fx.fast),
             (KeyCode::Digit1, &mut self.fx.cascades),
             (KeyCode::Digit2, &mut self.fx.physical_sky),
             (KeyCode::Digit3, &mut self.fx.shafts),
@@ -1269,8 +1301,8 @@ impl Game for Demo {
 
 fn draw_panel(ui: &mut Ui, d: &Demo) {
     let (x, y) = (16.0, 16.0);
-    ui.rect(x, y, 350.0, 308.0, [0.02, 0.03, 0.05, 0.62]);
-    ui.rect(x, y, 3.0, 308.0, [1.0, 0.72, 0.35, 1.0]);
+    ui.rect(x, y, 350.0, 328.0, [0.02, 0.03, 0.05, 0.62]);
+    ui.rect(x, y, 3.0, 328.0, [1.0, 0.72, 0.35, 1.0]);
     let h = d.hours.floor();
     let m = ((d.hours - h) * 60.0).floor();
     ui.text_shadow(x + 14.0, y + 12.0, 16.0, [1.0, 0.92, 0.8, 1.0], "LAKESIDE RUINS");
@@ -1286,6 +1318,7 @@ fn draw_panel(ui: &mut Ui, d: &Demo) {
         ("8", "Fog and mist", d.fx.mist),
         ("9", "Water reflections", d.fx.reflections),
         ("0", "Clouds", d.fx.clouds),
+        ("L", "Performance mode", d.fx.fast),
     ];
     for (i, (key, name, on)) in items.iter().enumerate() {
         let ty = y + 62.0 + i as f32 * 20.0;
@@ -1295,8 +1328,8 @@ fn draw_panel(ui: &mut Ui, d: &Demo) {
         ui.text(x + 290.0, ty, 12.0, c, if *on { "ON" } else { "off" });
     }
     let help = if d.touring { "C: fly yourself  [ ]: time  T: pause" } else { "RMB look, WASD fly  C: tour  [ ]: time" };
-    ui.text(x + 14.0, y + 272.0, 10.0, [0.6, 0.65, 0.75, 1.0], help);
-    ui.text(x + 14.0, y + 288.0, 10.0, [0.6, 0.65, 0.75, 1.0], "H: hide panel   F11: fullscreen   Esc: quit");
+    ui.text(x + 14.0, y + 292.0, 10.0, [0.6, 0.65, 0.75, 1.0], help);
+    ui.text(x + 14.0, y + 308.0, 10.0, [0.6, 0.65, 0.75, 1.0], "H: hide panel   F11: fullscreen   Esc: quit");
 }
 
 fn config() -> RendererConfig {
@@ -1309,7 +1342,7 @@ fn screenshot(args: &[String]) -> anyhow::Result<()> {
     let hours: f32 = arg("--time").and_then(|s| s.parse().ok()).unwrap_or(17.6);
     let view: usize = arg("--view").and_then(|s| s.parse().ok()).unwrap_or(0).min(VIEWS.len() - 1);
     let (w, h) = arg("--size").and_then(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))).unwrap_or((1600u32, 900u32));
-    let mut fx = Effects { dof: args.iter().any(|a| a == "--dof"), ..Default::default() };
+    let mut fx = Effects { dof: args.iter().any(|a| a == "--dof"), fast: args.iter().any(|a| a == "--fast"), ..Default::default() };
     // --off 39: switch effects off by their key number.
     for c in arg("--off").unwrap_or_default().chars() {
         let flag = match c {
@@ -1346,6 +1379,16 @@ fn screenshot(args: &[String]) -> anyhow::Result<()> {
     }
     camera.position = pos;
     camera.look_at(look);
+    // --bench N: render N more frames and report the average frame time
+    // (including reading the image back, so only good for comparisons).
+    if let Some(n) = arg("--bench").and_then(|n| n.parse::<u32>().ok()) {
+        renderer.render_to_image(&world, &camera, &lighting);
+        let start = std::time::Instant::now();
+        for _ in 0..n.max(1) {
+            renderer.render_to_image(&world, &camera, &lighting);
+        }
+        println!("bench: {:.1} ms per frame over {n} frames", start.elapsed().as_secs_f64() * 1000.0 / n.max(1) as f64);
+    }
     let start = std::time::Instant::now();
     let image = renderer.render_to_image(&world, &camera, &lighting);
     let s = renderer.stats();
@@ -1364,7 +1407,7 @@ fn main() -> anyhow::Result<()> {
     let config = EngineConfig { title: "Rust Engine - Graphics".into(), width: 1600, height: 900, fullscreen, renderer: config(), ..Default::default() };
     rust_engine::run(
         config,
-        Demo { scene: None, fly: FlyCamera { speed: 10.0, ..Default::default() }, fx: Effects::default(), hours: 16.8, paused: false, touring: true, tour_time: 0.0, show_panel: true, fps: 60.0 },
+        Demo { scene: None, fly: FlyCamera { speed: 10.0, ..Default::default() }, fx: Effects { fast: std::env::args().any(|a| a == "--fast"), ..Default::default() }, hours: 16.8, paused: false, touring: true, tour_time: 0.0, show_panel: true, fps: 60.0 },
     )
 }
 
@@ -1377,9 +1420,10 @@ fn deflect(d: Vec3, angle: f32, seed: u32) -> Vec3 {
 }
 
 /// One limb of a tree, in two slightly bent segments, forking into smaller
-/// limbs until they get thin; the ends (and their lengths) go to `tips`.
+/// limbs until they get thin; the twigs that carry leaves (from, to, length)
+/// go to `tips`.
 #[allow(clippy::too_many_arguments)]
-fn grow(s: &mut Sculpt, tips: &mut Vec<(Vec3, f32)>, start: Vec3, dir: Vec3, len: f32, radius: f32, depth: u32, seed: u32, bark: Vec4) {
+fn grow(s: &mut Sculpt, tips: &mut Vec<(Vec3, Vec3, f32)>, start: Vec3, dir: Vec3, len: f32, radius: f32, depth: u32, seed: u32, bark: Vec4) {
     let mid = start + dir * len * 0.5;
     // Limbs curve upward toward the light as they grow.
     let d2 = (deflect(dir, 0.22, seed) + Vec3::Y * 0.18).normalize();
@@ -1389,7 +1433,7 @@ fn grow(s: &mut Sculpt, tips: &mut Vec<(Vec3, f32)>, start: Vec3, dir: Vec3, len
     s.add(Shape::capsule(start, mid, radius, r_mid), bark).blend(radius * 0.5).noise(radius * 0.1, 3.0 / radius.max(0.1));
     s.add(Shape::capsule(mid, end, r_mid, r_end), bark).blend(radius * 0.3);
     if depth == 0 || r_end < 0.045 {
-        tips.push((end, len));
+        tips.push((mid, end, len));
         return;
     }
     let kids = 2 + u32::from(hash(seed + 3) < 0.5);
@@ -1403,14 +1447,14 @@ fn grow(s: &mut Sculpt, tips: &mut Vec<(Vec3, f32)>, start: Vec3, dir: Vec3, len
     }
     // The odd leafy twig along the limb itself, so crowns aren't hollow.
     if depth <= 2 {
-        tips.push((mid, len * 0.6));
+        tips.push((start, mid, len * 0.6));
     }
 }
 
 /// A broadleaf tree that branches like a real one: a flared trunk forks
 /// into limbs, those into smaller limbs, with clusters of leaf cards at
 /// every tip. Returns (wood, leaves).
-fn broadleaf(seed: u32) -> (Mesh, Mesh) {
+fn broadleaf(seed: u32, lod: bool) -> (Mesh, Mesh) {
     let mut s = Sculpt::new();
     let bark = srgb(0.8, 0.82, 0.8);
     let h = 2.6 + hash(seed) * 1.6;
@@ -1423,20 +1467,25 @@ fn broadleaf(seed: u32) -> (Mesh, Mesh) {
     let mut tips = Vec::new();
     let lean = deflect(Vec3::Y, 0.06 + hash(seed + 9) * 0.08, seed + 10);
     grow(&mut s, &mut tips, Vec3::new(0.0, -0.3, 0.0), lean, h, 0.36, 4, seed * 101 + 17, bark);
-    let wood = s.mesh(0.065);
+    let wood = s.mesh(if lod { 0.18 } else { 0.065 });
 
-    let center = tips.iter().map(|t| t.0).sum::<Vec3>() / tips.len().max(1) as f32;
-    let reach = tips.iter().map(|t| (t.0 - center).length()).fold(1.0, f32::max) + 1.0;
+    let center = tips.iter().map(|t| t.1).sum::<Vec3>() / tips.len().max(1) as f32;
+    let reach = tips.iter().map(|t| (t.1 - center).length()).fold(1.0, f32::max) + 1.0;
     let mut m = Mesh::default();
     let mut k = seed * 7919;
-    for (tip, len) in &tips {
-        let size = (0.7 + len * 0.25).min(1.4);
-        let cards = 16 + (len * 8.0) as u32;
-        for _ in 0..cards.min(34) {
+    for (from, to, len) in &tips {
+        // Leaves all along the twig, thickest toward its end: crowns read as
+        // layered sprays instead of separate balls.
+        let size = (0.55 + len * 0.2).min(1.1);
+        let cards = (20.0 + len * 8.0).min(36.0) as u32;
+        let cards = if lod { cards / 3 } else { cards };
+        let grow_card = if lod { 1.7 } else { 1.0 };
+        for _ in 0..cards {
             k += 5;
-            let p = *tip + sphere_dir(k) * size * (0.3 + 0.9 * hash(k + 2).sqrt());
+            let t = hash(k + 1).sqrt();
+            let p = from.lerp(*to, 0.15 + 0.85 * t) + sphere_dir(k) * size * (0.25 + 0.75 * hash(k + 2).sqrt()) * (0.5 + 0.5 * t);
             let q = Quat::from_axis_angle(sphere_dir(k + 3), hash(k + 4) * std::f32::consts::TAU);
-            let card_size = 0.45 + hash(k + 6) * 0.25;
+            let card_size = (0.4 + hash(k + 6) * 0.22) * grow_card;
             let out = p - center;
             let normal = out.normalize_or(Vec3::Y) + Vec3::Y * 0.45;
             let depth = (out.length() / reach).clamp(0.0, 1.0);
@@ -1476,33 +1525,29 @@ fn rock(seed: u32, cell: f32) -> Mesh {
 }
 
 /// A rock outcrop: a few big fractured blocks leaning together.
-fn outcrop(seed: u32) -> Mesh {
+fn outcrop(seed: u32) -> Sculpt {
     let mut s = Sculpt::new();
-    for b in 0..4u32 {
+    for b in 0..6u32 {
         let k = seed * 31 + b * 7;
-        let size = Vec3::new(1.0 + hash(k) * 0.8, 0.8 + hash(k + 1) * 0.9, 0.9 + hash(k + 2) * 0.7);
+        let size = Vec3::new(0.7 + hash(k) * 0.9, 0.6 + hash(k + 1) * 0.9, 0.6 + hash(k + 2) * 0.8);
         let at = Vec3::new((hash(k + 3) - 0.5) * 2.6, size.y * 0.4, (hash(k + 4) - 0.5) * 2.2);
         let rot = Quat::from_rotation_y(hash(k + 5) * 6.0) * Quat::from_rotation_x((hash(k + 6) - 0.5) * 0.5);
-        s.add(Shape::ellipsoid(size), Vec4::splat(0.9 + hash(k + 8) * 0.1).with_w(1.0)).at(at).rotated(rot).blend(0.3).noise(0.14, 1.1);
+        s.add(Shape::ellipsoid(size), Vec4::splat(0.9 + hash(k + 8) * 0.1).with_w(1.0)).at(at).rotated(rot).blend(0.45).noise(0.16, 1.3);
     }
-    // Fracture faces through the whole group, and bedding grooves.
+    // Fracture faces through the whole group.
     for f in 0..5u32 {
         let n = (sphere_dir(seed * 19 + f) * Vec3::new(1.0, 0.5, 1.0) + Vec3::Y * 0.2).normalize();
         let rot = Quat::from_rotation_arc(Vec3::Y, n);
         s.subtract(Shape::rounded_box(Vec3::new(12.0, 4.0, 12.0), 0.0)).at(n * (1.6 + hash(seed * 3 + f) * 0.8 + 2.0) + Vec3::Y * 0.8).rotated(rot).blend(0.08).noise(0.05, 2.0);
     }
-    let tilt = Quat::from_rotation_x(hash(seed + 7) * 0.3 - 0.15);
-    for b in 0..3u32 {
-        s.subtract(Shape::rounded_box(Vec3::new(10.0, 0.05, 10.0), 0.0)).at(Vec3::Y * (0.4 + b as f32 * 0.55 + hash(seed + b) * 0.1)).rotated(tilt).blend(0.05).noise(0.04, 3.0);
-    }
     s.paint(Shape::ellipsoid(Vec3::new(3.0, 0.9, 3.0)), srgb(0.48, 0.58, 0.32)).at(Vec3::new(0.0, 2.6, 0.0)).blend(0.3).noise(0.4, 1.5);
     s.paint(Shape::ellipsoid(Vec3::new(3.5, 0.6, 3.0)), srgb(0.5, 0.52, 0.36)).at(Vec3::new(0.0, -0.3, 0.0)).blend(0.3).noise(0.3, 2.0);
-    s.mesh(0.1)
+    s
 }
 
 /// A broken wall of dressed stone blocks in staggered courses; the top
 /// crumbles away unevenly and a few blocks are missing or out of line.
-fn ruined_wall(seed: u32, length: f32, height: f32) -> Mesh {
+fn ruined_wall(seed: u32, length: f32, height: f32) -> Sculpt {
     let mut s = Sculpt::new();
     let course = 0.42;
     let mut row = 0;
@@ -1534,7 +1579,7 @@ fn ruined_wall(seed: u32, length: f32, height: f32) -> Mesh {
     // A footing course, moss along the foot and grime under the top.
     s.add(Shape::rounded_box(Vec3::new(length + 0.3, 0.35, 0.85), 0.06), (stone() * 0.9).with_w(1.0)).at(Vec3::new(0.0, -0.1, 0.0)).noise(0.03, 3.0);
     s.paint(Shape::rounded_box(Vec3::new(length + 1.0, 0.9, 1.4), 0.3), srgb(0.42, 0.5, 0.3)).at(Vec3::new(0.0, -0.1, 0.0)).blend(0.25).noise(0.35, 2.0);
-    s.mesh(0.055)
+    s
 }
 
 /// A fallen column drum: fluted, chipped, with moss on its upper side.
@@ -1583,7 +1628,7 @@ fn flagstones(center: Vec3, radius: f32) -> Mesh {
 
 /// A fallen log with broken ends, a branch stub and moss on top, built
 /// upright (so the bark texture runs along it) and laid down at spawn.
-fn log(seed: u32) -> Mesh {
+fn log(seed: u32) -> Sculpt {
     let mut s = Sculpt::new();
     let bark = srgb(0.75, 0.75, 0.72);
     let len = 3.5 + hash(seed) * 2.5;
@@ -1594,11 +1639,11 @@ fn log(seed: u32) -> Mesh {
     s.subtract(Shape::rounded_box(Vec3::new(2.0, 1.0, 2.0), 0.0)).at(Vec3::new(0.0, len * 0.5 + 0.3, 0.0)).rotated(Quat::from_rotation_x(0.5)).noise(0.08, 4.0).color(wood);
     s.subtract(Shape::rounded_box(Vec3::new(2.0, 1.0, 2.0), 0.0)).at(Vec3::new(0.0, -len * 0.5 - 0.35, 0.0)).rotated(Quat::from_rotation_z(0.3)).noise(0.06, 5.0).color(wood);
     s.paint(Shape::capsule(Vec3::new(-0.3, -len * 0.4, 0.0), Vec3::new(-0.3, len * 0.3, 0.0), 0.3, 0.25), srgb(0.42, 0.55, 0.28)).blend(0.12).noise(0.15, 3.0);
-    s.mesh(0.05)
+    s
 }
 
 /// A sawn stump with its roots spreading into the ground.
-fn stump(seed: u32) -> Mesh {
+fn stump(seed: u32) -> Sculpt {
     let mut s = Sculpt::new();
     let bark = srgb(0.78, 0.78, 0.75);
     let h = 0.5 + hash(seed) * 0.4;
@@ -1609,7 +1654,7 @@ fn stump(seed: u32) -> Mesh {
     }
     // The cut face: pale wood, a little weathered.
     s.subtract(Shape::rounded_box(Vec3::new(2.0, 1.0, 2.0), 0.0)).at(Vec3::new(0.0, h + 0.5, 0.0)).rotated(Quat::from_rotation_x(0.12)).noise(0.01, 8.0).color(srgb(0.85, 0.72, 0.52));
-    s.mesh(0.035)
+    s
 }
 
 /// A fern frond (sRGB, transparent background): a stem up the card with
@@ -1681,7 +1726,7 @@ fn fern(seed: u32) -> Mesh {
 
 /// A low bush: leaf cards in a squat dome around a few stems. Returns
 /// (stems, leaves).
-fn bush(seed: u32) -> (Mesh, Mesh) {
+fn bush(seed: u32, lod: bool) -> (Mesh, Mesh) {
     let mut s = Sculpt::new();
     let bark = srgb(0.7, 0.7, 0.68);
     let mut ends = Vec::new();
@@ -1691,17 +1736,18 @@ fn bush(seed: u32) -> (Mesh, Mesh) {
         s.add(Shape::capsule(Vec3::new(0.0, -0.1, 0.0), e, 0.07, 0.04), bark).blend(0.05);
         ends.push(e);
     }
-    let stems = s.mesh(0.035);
+    let stems = s.mesh(if lod { 0.1 } else { 0.035 });
     let r = Vec3::new(1.1 + hash(seed) * 0.4, 0.8 + hash(seed + 1) * 0.3, 1.0 + hash(seed + 2) * 0.4);
     let center = Vec3::Y * r.y * 0.65;
     let mut m = Mesh::default();
-    for c in 0..90u32 {
+    let step = if lod { 3 } else { 1 };
+    for c in (0..90u32).step_by(step) {
         let k = seed * 3331 + c * 5;
         let dir = sphere_dir(k);
         let dir = Vec3::new(dir.x, dir.y.abs() * 0.8 + 0.1, dir.z);
         let p = center + dir * r * (0.45 + 0.6 * hash(k + 2).sqrt()) - Vec3::Y * 0.15;
         let q = Quat::from_axis_angle(sphere_dir(k + 3), hash(k + 4) * std::f32::consts::TAU);
-        let size = 0.42 + hash(k + 6) * 0.2;
+        let size = (0.42 + hash(k + 6) * 0.2) * if lod { 1.6 } else { 1.0 };
         let out = p - center;
         let ao = (0.35 + 0.65 * smooth(0.2, 1.0, out.length() / r.max_element())) * (0.7 + 0.3 * smooth(-0.6, 0.8, out.y));
         let col = (Vec4::ONE * ao * (0.9 + hash(k + 8) * 0.2)).with_w(1.0);

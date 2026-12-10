@@ -196,6 +196,8 @@ struct GpuMesh {
     index_count: u32,
     /// Bounding sphere in mesh space (center, radius), for culling.
     bounds: (Vec3, f32),
+    /// A simpler stand-in drawn beyond this distance (see [`Renderer::set_lod`]).
+    lod: Option<(MeshHandle, f32)>,
 }
 
 /// Six (or fewer) planes, normals pointing inward, for sphere culling.
@@ -1154,8 +1156,32 @@ impl Renderer {
             let radius = mesh.vertices.iter().map(|v| Vec3::from(v.position).distance(center)).fold(0.0, f32::max);
             (center, radius)
         };
-        self.meshes.push(GpuMesh { vertices, indices, index_count: mesh.indices.len() as u32, bounds });
+        self.meshes.push(GpuMesh { vertices, indices, index_count: mesh.indices.len() as u32, bounds, lod: None });
         MeshHandle(self.meshes.len() as u32 - 1)
+    }
+
+    /// Level of detail: draw `lod` (a simpler version of `mesh`, same origin
+    /// and size) instead of `mesh` beyond `distance` meters from the camera,
+    /// and in all but the nearest shadow cascade. Every instance of `mesh`
+    /// switches; `None` turns it off again. LOD meshes can have their own LOD.
+    pub fn set_lod(&mut self, mesh: MeshHandle, lod: Option<MeshHandle>, distance: f32) {
+        let count = self.meshes.len();
+        if let Some(m) = self.meshes.get_mut(mesh.0 as usize) {
+            m.lod = lod.filter(|l| *l != mesh && (l.0 as usize) < count).map(|l| (l, distance.max(0.0)));
+        }
+    }
+
+    /// The mesh to draw at squared distance `d2` (camera) or in a far
+    /// shadow cascade (`far_shadow`), following LOD links.
+    fn pick_lod(&self, mesh: MeshHandle, d2: f32, far_shadow: bool) -> MeshHandle {
+        let mut m = mesh;
+        for _ in 0..4 {
+            match self.meshes[m.0 as usize].lod {
+                Some((lod, d)) if far_shadow || d2 > d * d => m = lod,
+                _ => break,
+            }
+        }
+        m
     }
 
     /// Upload an RGBA8 (sRGB) image as a material texture. It is resampled
@@ -1483,26 +1509,42 @@ impl Renderer {
         let mut pass_batches: Vec<Vec<(BatchKey, std::ops::Range<u32>)>> = Vec::with_capacity(1 + cascade_count);
         let eye = camera.position;
         let view_frustum = Frustum::new(view_proj, true);
-        let cull = |raw: &mut Vec<InstanceRaw>, keep: &dyn Fn(&Candidate) -> bool| {
+        let any_lod = self.meshes.iter().any(|m| m.lod.is_some());
+        // Keeps the instances that pass `keep`, swapped to their LOD mesh
+        // (`far_shadow` = always the LOD), grouped into batches.
+        let cull = |raw: &mut Vec<InstanceRaw>, keep: &dyn Fn(&Candidate) -> bool, far_shadow: bool| {
+            let mut picked: Vec<(BatchKey, u32)> = self
+                .scratch
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| keep(c))
+                .map(|(i, c)| {
+                    let mesh = if any_lod { self.pick_lod(c.key.3, c.center.distance_squared(eye), far_shadow) } else { c.key.3 };
+                    ((c.key.0, c.key.1, c.key.2, mesh), i as u32)
+                })
+                .collect();
+            if any_lod {
+                picked.sort_by_key(|p| p.0);
+            }
             let mut batches: Vec<(BatchKey, std::ops::Range<u32>)> = Vec::new();
-            for c in self.scratch.iter().filter(|c| keep(c)) {
+            for (key, idx) in picked {
                 let i = raw.len() as u32;
-                raw.push(c.raw);
+                raw.push(self.scratch[idx as usize].raw);
                 match batches.last_mut() {
-                    Some((k, range)) if *k == c.key => range.end = i + 1,
-                    _ => batches.push((c.key, i..i + 1)),
+                    Some((k, range)) if *k == key => range.end = i + 1,
+                    _ => batches.push((key, i..i + 1)),
                 }
             }
             batches
         };
         let in_range = |c: &Candidate| c.cull_distance <= 0.0 || c.center.distance_squared(eye) < (c.cull_distance + c.radius).powi(2);
-        pass_batches.push(cull(&mut raw, &|c| in_range(c) && view_frustum.contains(c.center, c.radius)));
+        pass_batches.push(cull(&mut raw, &|c| in_range(c) && view_frustum.contains(c.center, c.radius), false));
         if lighting.shadows {
             for (i, m) in cascades.iter().enumerate().take(cascade_count) {
                 let frustum = Frustum::new(Mat4::from_cols_array_2d(m), false);
                 // Casters smaller than about a texel can't show in this cascade.
                 let min_radius = extents[i] * 2.0 / self.config.shadow_map_size as f32;
-                pass_batches.push(cull(&mut raw, &|c| !c.key.1 && c.radius > min_radius && in_range(c) && frustum.contains(c.center, c.radius)));
+                pass_batches.push(cull(&mut raw, &|c| !c.key.1 && c.radius > min_radius && in_range(c) && frustum.contains(c.center, c.radius), i > 0));
             }
         }
         if raw.len() > self.instance_capacity {
