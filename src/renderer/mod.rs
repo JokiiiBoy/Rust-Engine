@@ -337,6 +337,19 @@ pub struct Renderer {
 
     /// Retro post-processing settings; change them any time.
     pub post: PostSettings,
+    /// Redraw the third and fourth shadow cascades on alternate frames
+    /// (default on): they cover distant ground, where a frame's lag doesn't
+    /// show, and they're the most expensive. A cascade is always redrawn
+    /// at once when its size or the sun's direction changes noticeably.
+    pub stagger_far_cascades: bool,
+    /// Scales every LOD switch distance and every cull distance (default 1).
+    /// Below 1 trades detail for speed: simpler meshes sooner and small
+    /// plants dropped nearer the camera. Good for a performance mode.
+    pub detail_distance: f32,
+    /// Frames rendered, and the last matrix, sun direction and extent each
+    /// cascade was drawn with (for staggering).
+    frame_index: u64,
+    cascade_cache: [Option<(Mat4, Vec3, f32)>; MAX_CASCADES],
     post_pipeline: wgpu::RenderPipeline,
     post_layout: wgpu::BindGroupLayout,
     post_uniform: wgpu::Buffer,
@@ -1009,6 +1022,10 @@ impl Renderer {
             instance_buffer,
             instance_capacity,
             scratch: Vec::new(),
+            stagger_far_cascades: true,
+            detail_distance: 1.0,
+            frame_index: 0,
+            cascade_cache: [None; MAX_CASCADES],
             ui_pipeline,
             ui_bind_group,
             ui_globals,
@@ -1179,7 +1196,7 @@ impl Renderer {
         let mut m = mesh;
         for step in 0..4 {
             match self.meshes[m.0 as usize].lod {
-                Some((lod, d)) if step < min_steps || d2 > d * d => m = lod,
+                Some((lod, d)) if step < min_steps || d2 > d * d * self.detail_distance * self.detail_distance => m = lod,
                 _ => break,
             }
         }
@@ -1400,6 +1417,7 @@ impl Renderer {
     ) {
         // ---- collect instances, batched by mesh ----
         self.scratch.clear();
+        let detail = self.detail_distance.max(0.05);
         for (_, (t, r)) in world.query::<(&Transform, &MeshRenderer)>().iter() {
             if !r.visible || r.mesh.0 as usize >= self.meshes.len() {
                 continue;
@@ -1415,7 +1433,7 @@ impl Renderer {
                 key: (r.aura, !r.cast_shadows || r.aura, cutout > 0.0, r.mesh),
                 center: model.transform_point3(local_center),
                 radius,
-                cull_distance: r.cull_distance,
+                cull_distance: r.cull_distance * detail,
                 raw: InstanceRaw {
                     model: model.to_cols_array_2d(),
                     normal: t.normal_matrix().to_cols_array_2d(),
@@ -1448,7 +1466,7 @@ impl Renderer {
                             0.0
                         },
                     ],
-                    wind: [m.wind.max(0.0), cutout, m.translucency.max(0.0), r.cull_distance.max(0.0)],
+                    wind: [m.wind.max(0.0), cutout, m.translucency.max(0.0), r.cull_distance.max(0.0) * detail],
                 },
             });
         }
@@ -1503,14 +1521,42 @@ impl Renderer {
         let extents = Self::cascade_extents(lighting, cascade_count);
         let mut cascades = [[[0.0f32; 4]; 4]; MAX_CASCADES];
         let mut cascade_data = vec![0u8; CASCADE_STRIDE as usize * MAX_CASCADES];
+        self.frame_index += 1;
+        let sun = lighting.sun_direction.normalize_or(Vec3::NEG_Y);
+        // Which cascades get redrawn this frame (see `stagger_far_cascades`).
+        let mut redraw = [true; MAX_CASCADES];
         for i in 0..cascade_count {
-            let m = Self::light_view_proj(camera, lighting, self.config.shadow_map_size, extents[i]);
+            let m = match self.cascade_cache[i] {
+                Some((m, dir, extent))
+                    if self.stagger_far_cascades
+                        && lighting.shadows
+                        && i >= 2
+                        && (self.frame_index + i as u64) % 2 == 1
+                        && dir.dot(sun) > 0.99995
+                        && (extent - extents[i]).abs() < 1e-3 =>
+                {
+                    redraw[i] = false;
+                    m
+                }
+                _ => {
+                    let m = Self::light_view_proj(camera, lighting, self.config.shadow_map_size, extents[i]);
+                    self.cascade_cache[i] = Some((m, sun, extents[i]));
+                    m
+                }
+            };
             cascades[i] = m.to_cols_array_2d();
             let at = i * CASCADE_STRIDE as usize;
             cascade_data[at..at + 64].copy_from_slice(bytemuck::cast_slice(&m.to_cols_array()));
             cascade_data[at + 64..at + 68].copy_from_slice(&self.start.elapsed().as_secs_f32().to_ne_bytes());
         }
         self.queue.write_buffer(&self.cascade_buffer, 0, &cascade_data);
+        // Unused (cleared) cascades must be redrawn when they come back.
+        for c in self.cascade_cache.iter_mut().skip(cascade_count) {
+            *c = None;
+        }
+        if !lighting.shadows {
+            self.cascade_cache = [None; MAX_CASCADES];
+        }
 
         // ---- culling: one list of instances per pass (the camera, then each
         // shadow cascade), each in batch order, packed into one buffer ----
@@ -1520,40 +1566,58 @@ impl Renderer {
         let view_frustum = Frustum::new(view_proj, true);
         let any_lod = self.meshes.iter().any(|m| m.lod.is_some());
         // Keeps the instances that pass `keep`, swapped to their LOD mesh
-        // (at least `min_steps` down), grouped into batches.
-        let cull = |raw: &mut Vec<InstanceRaw>, keep: &dyn Fn(&Candidate) -> bool, min_steps: usize| {
-            let mut picked: Vec<(BatchKey, u32)> = self
+        // (at least `min_steps` down), grouped into batches. With
+        // `front_to_back` (the camera pass), instances within a batch and the
+        // batches themselves go nearest first, so the depth test rejects
+        // most hidden pixels (dense foliage) before they are shaded.
+        let cull = |raw: &mut Vec<InstanceRaw>, keep: &dyn Fn(&Candidate) -> bool, min_steps: usize, front_to_back: bool| {
+            // Squared distances are positive, so their bits sort like the floats.
+            let mut picked: Vec<(BatchKey, u32, u32)> = self
                 .scratch
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| keep(c))
                 .map(|(i, c)| {
-                    let mesh = if any_lod { self.pick_lod(c.key.3, c.center.distance_squared(eye), min_steps) } else { c.key.3 };
-                    ((c.key.0, c.key.1, c.key.2, mesh), i as u32)
+                    let d2 = c.center.distance_squared(eye);
+                    let mesh = if any_lod { self.pick_lod(c.key.3, d2, min_steps) } else { c.key.3 };
+                    ((c.key.0, c.key.1, c.key.2, mesh), if front_to_back { d2.to_bits() } else { 0 }, i as u32)
                 })
                 .collect();
-            if any_lod {
-                picked.sort_by_key(|p| p.0);
+            if any_lod || front_to_back {
+                picked.sort_unstable_by_key(|p| (p.0, p.1, p.2));
             }
             let mut batches: Vec<(BatchKey, std::ops::Range<u32>)> = Vec::new();
-            for (key, idx) in picked {
+            let mut nearest: Vec<u32> = Vec::new();
+            for (key, d, idx) in picked {
                 let i = raw.len() as u32;
                 raw.push(self.scratch[idx as usize].raw);
                 match batches.last_mut() {
                     Some((k, range)) if *k == key => range.end = i + 1,
-                    _ => batches.push((key, i..i + 1)),
+                    _ => {
+                        batches.push((key, i..i + 1));
+                        nearest.push(d);
+                    }
                 }
+            }
+            if front_to_back {
+                let mut order: Vec<usize> = (0..batches.len()).collect();
+                order.sort_by_key(|&b| nearest[b]);
+                batches = order.into_iter().map(|b| batches[b].clone()).collect();
             }
             batches
         };
         let in_range = |c: &Candidate| c.cull_distance <= 0.0 || c.center.distance_squared(eye) < (c.cull_distance + c.radius).powi(2);
-        pass_batches.push(cull(&mut raw, &|c| in_range(c) && view_frustum.contains(c.center, c.radius), 0));
+        pass_batches.push(cull(&mut raw, &|c| in_range(c) && view_frustum.contains(c.center, c.radius), 0, true));
         if lighting.shadows {
             for (i, m) in cascades.iter().enumerate().take(cascade_count) {
                 let frustum = Frustum::new(Mat4::from_cols_array_2d(m), false);
                 // Casters smaller than about a texel can't show in this cascade.
                 let min_radius = extents[i] * 2.0 / self.config.shadow_map_size as f32;
-                pass_batches.push(cull(&mut raw, &|c| !c.key.1 && c.radius > min_radius && in_range(c) && frustum.contains(c.center, c.radius), i));
+                if !redraw[i] {
+                    pass_batches.push(Vec::new());
+                    continue;
+                }
+                pass_batches.push(cull(&mut raw, &|c| !c.key.1 && c.radius > min_radius && in_range(c) && frustum.contains(c.center, c.radius), i, false));
             }
         }
         if raw.len() > self.instance_capacity {
@@ -1601,6 +1665,10 @@ impl Renderer {
 
         // ---- shadow pass: one per cascade ----
         for (i, layer) in self.shadow_layers.iter().enumerate() {
+            // A staggered cascade keeps last frame's map (and matrix).
+            if i < cascade_count && !redraw[i] && lighting.shadows {
+                continue;
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow pass"),
                 color_attachments: &[],
