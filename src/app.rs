@@ -15,7 +15,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 /// Window and engine settings.
@@ -268,6 +268,19 @@ impl<G: Game> ApplicationHandler for App<G> {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                // F11 or Alt+Enter toggles fullscreen in every game. The key
+                // isn't passed on, so Alt+Enter doesn't also press a button.
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    let alt = input.key_down(KeyCode::AltLeft) || input.key_down(KeyCode::AltRight);
+                    let enter = matches!(code, KeyCode::Enter | KeyCode::NumpadEnter);
+                    if code == KeyCode::F11 || (alt && enter) {
+                        if event.state == ElementState::Pressed && !event.repeat {
+                            let on = r.ctx.window.fullscreen().is_none();
+                            r.ctx.window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+                        }
+                        return;
+                    }
+                }
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
                         ElementState::Pressed => input.press_key(code),

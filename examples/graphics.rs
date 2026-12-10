@@ -10,7 +10,8 @@
 //!
 //! Controls: hold right mouse to look, WASD fly, Space/Q up/down, Shift
 //! faster. T pauses the clock, [ and ] scrub the time of day, C toggles the
-//! camera tour, 1-8 toggle effects, H hides the panel, Esc quits.
+//! camera tour, 1-0 toggle effects, H hides the panel, F11 or Alt+Enter
+//! toggles fullscreen (or start with --fullscreen), Esc quits.
 //!
 //! Headless screenshots:
 //! cargo run --release --example graphics -- --shot out.png [--time 17.5] [--view 0-3] [--size 1600x900] [--cam x,y,z,tx,ty,tz]
@@ -996,7 +997,7 @@ fn draw_panel(ui: &mut Ui, d: &Demo) {
     }
     let help = if d.touring { "C: fly yourself  [ ]: time  T: pause" } else { "RMB look, WASD fly  C: tour  [ ]: time" };
     ui.text(x + 14.0, y + 272.0, 10.0, [0.6, 0.65, 0.75, 1.0], help);
-    ui.text(x + 14.0, y + 288.0, 10.0, [0.6, 0.65, 0.75, 1.0], "H: hide panel   Esc: quit");
+    ui.text(x + 14.0, y + 288.0, 10.0, [0.6, 0.65, 0.75, 1.0], "H: hide panel   F11: fullscreen   Esc: quit");
 }
 
 fn config() -> RendererConfig {
@@ -1060,7 +1061,8 @@ fn main() -> anyhow::Result<()> {
     if args.iter().any(|a| a == "--shot") {
         return screenshot(&args);
     }
-    let config = EngineConfig { title: "Rust Engine - Graphics".into(), width: 1600, height: 900, renderer: config(), ..Default::default() };
+    let fullscreen = std::env::args().any(|a| a == "--fullscreen");
+    let config = EngineConfig { title: "Rust Engine - Graphics".into(), width: 1600, height: 900, fullscreen, renderer: config(), ..Default::default() };
     rust_engine::run(
         config,
         Demo { scene: None, fly: FlyCamera { speed: 10.0, ..Default::default() }, fx: Effects::default(), hours: 16.8, paused: false, touring: true, tour_time: 0.0, show_panel: true, fps: 60.0 },
