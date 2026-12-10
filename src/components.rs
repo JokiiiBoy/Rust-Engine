@@ -34,6 +34,10 @@ pub enum Detail {
     /// ([`crate::mesh::with_detail`]), so one mesh can mix cloth, fur and
     /// leather.
     PerVertex,
+    /// Moving water: rolling waves in world space, sky reflections with
+    /// Fresnel and sun glints. Strength scales the waves, scale their size
+    /// (see [`Material::water`]).
+    Water,
 }
 use glam::{Vec3, Vec4};
 
@@ -141,6 +145,33 @@ impl Material {
         self.unlit = true;
         self
     }
+    /// Animated water with the given deep-water sRGB color. Put it on a flat,
+    /// upward-facing mesh (a plane or a heightfield).
+    pub fn water(r: f32, g: f32, b: f32) -> Self {
+        Self { roughness: 0.04, ..Self::color(r, g, b) }.with_detail(Detail::Water, 1.0, 1.0)
+    }
+}
+
+/// A physically based sky: sunlight scattered by air (blue sky, red
+/// sunsets) and haze, a sun disc, and a moon and stars at night. Usually set
+/// through [`Lighting::set_time_of_day`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicalSky {
+    /// Direction toward the sun (may be below the horizon at night).
+    pub sun: Vec3,
+    /// Haze and dust (0 = crystal clear, 1 = very hazy): a wider, whiter
+    /// glow around the sun.
+    pub haze: f32,
+    /// Star brightness at night (0 = none).
+    pub stars: f32,
+    /// Overall sky brightness.
+    pub brightness: f32,
+}
+
+impl Default for PhysicalSky {
+    fn default() -> Self {
+        Self { sun: Vec3::new(0.3, 0.6, 0.3).normalize(), haze: 0.3, stars: 1.0, brightness: 1.0 }
+    }
 }
 
 /// Makes an entity (which must also have a [`crate::Transform`]) visible.
@@ -203,6 +234,10 @@ pub struct Lighting {
     pub sky_horizon: Vec3,
     /// Half-size in world units of the area covered by the shadow map.
     pub shadow_extent: f32,
+    /// Shadow cascades to use (1-4, up to `RendererConfig::shadow_cascades`).
+    /// With several, `shadow_extent` is the largest and the others shrink
+    /// toward the camera for crisp shadows nearby.
+    pub shadow_cascades: u32,
     pub shadows: bool,
     /// Smooth (filtered) shadow edges; off gives hard pixelated edges.
     pub soft_shadows: bool,
@@ -225,6 +260,11 @@ pub struct Lighting {
     pub mist_height: f32,
     /// World height where the mist is densest (usually the ground).
     pub mist_base: f32,
+    /// Physically based sky in place of the zenith/horizon gradient (None =
+    /// gradient). The gradient colors are still used for reflections and
+    /// ambient light, so keep them in step ([`Lighting::set_time_of_day`]
+    /// does both).
+    pub physical_sky: Option<PhysicalSky>,
 }
 
 impl Default for Lighting {
@@ -239,6 +279,7 @@ impl Default for Lighting {
             sky_zenith: Vec3::new(0.12, 0.32, 0.75),
             sky_horizon: Vec3::new(0.7, 0.8, 0.92),
             shadow_extent: 30.0,
+            shadow_cascades: 4,
             shadows: true,
             soft_shadows: true,
             fog_color: Vec3::new(0.7, 0.8, 0.92),
@@ -250,6 +291,73 @@ impl Default for Lighting {
             mist_density: 0.0,
             mist_height: 1.5,
             mist_base: 0.0,
+            physical_sky: None,
         }
     }
+}
+
+/// Light that gets through `air_mass` atmospheres along a ray (Rayleigh and
+/// haze extinction), per RGB channel.
+fn transmittance(air_mass: f32, haze: f32) -> Vec3 {
+    let rayleigh = Vec3::new(0.0464, 0.108, 0.265);
+    let mie = 0.025 + 0.05 * haze;
+    let tau = (rayleigh + Vec3::splat(mie)) * air_mass;
+    Vec3::new((-tau.x).exp(), (-tau.y).exp(), (-tau.z).exp())
+}
+
+impl Lighting {
+    /// Lighting for a time of day (0-24 hours: 6 sunrise, 12 noon, 18
+    /// sunset): the sun's path, its color reddening near the horizon,
+    /// ambient and sky colors, fog color, and a physical sky. At night the
+    /// moon lights the scene in a dim blue. Keeps fog density, mist, shadow
+    /// and other settings.
+    pub fn set_time_of_day(&mut self, hours: f32) {
+        let t = hours.rem_euclid(24.0) / 24.0 * std::f32::consts::TAU;
+        // Rises in the east (+X), highest at noon, tilted a little south.
+        let sun = Vec3::new(t.sin(), -t.cos() * 0.92, 0.38).normalize();
+        let haze = self.physical_sky.map_or(0.3, |p| p.haze);
+        let mut sky = self.physical_sky.unwrap_or_default();
+        sky.sun = sun;
+        self.physical_sky = Some(sky);
+
+        let elevation = sun.y.asin().to_degrees();
+        // Kasten-Young air mass, clamped at the horizon.
+        let air_mass = 1.0 / (sun.y.max(0.0) + 0.50572 * (elevation.max(0.0) + 6.07995).powf(-1.6364));
+        let tint = transmittance(air_mass.min(38.0), haze);
+        let day = smoothstep(-0.12, 0.08, sun.y);
+        let golden = (1.0 - smoothstep(0.0, 0.35, sun.y)) * day;
+
+        if sun.y > -0.04 {
+            self.sun_direction = -sun;
+            self.sun_color = tint / tint.max_element().max(1e-3);
+            self.sun_intensity = 3.2 * smoothstep(-0.04, 0.12, sun.y) * (0.35 + 0.65 * tint.max_element());
+        } else {
+            // Moonlight from opposite the sun.
+            let moon = (-sun + Vec3::new(0.0, 0.25, 0.0)).normalize();
+            self.sun_direction = -moon;
+            self.sun_color = Vec3::new(0.55, 0.68, 1.0);
+            self.sun_intensity = 0.32 * smoothstep(-0.04, -0.2, sun.y);
+        }
+        let night_sky = Vec3::new(0.035, 0.05, 0.1);
+        let day_sky = Vec3::new(0.5, 0.63, 0.88);
+        let dusk = Vec3::new(0.85, 0.5, 0.35);
+        self.ambient_sky = night_sky.lerp(day_sky, day).lerp(dusk, golden * 0.45);
+        self.ambient_ground = Vec3::new(0.06, 0.06, 0.07).lerp(Vec3::new(0.3, 0.26, 0.22), day);
+        self.ambient_intensity = 0.25 + 0.15 * day;
+        self.sky_zenith = Vec3::new(0.005, 0.01, 0.03).lerp(Vec3::new(0.12, 0.3, 0.72), day).lerp(Vec3::new(0.2, 0.25, 0.5), golden * 0.5);
+        self.sky_horizon = Vec3::new(0.02, 0.03, 0.06).lerp(Vec3::new(0.66, 0.76, 0.9), day).lerp(Vec3::new(1.0, 0.55, 0.3), golden * 0.8);
+        self.fog_color = self.sky_horizon * 0.9;
+    }
+
+    /// Default lighting at a time of day (see [`Lighting::set_time_of_day`]).
+    pub fn time_of_day(hours: f32) -> Self {
+        let mut l = Self::default();
+        l.set_time_of_day(hours);
+        l
+    }
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }

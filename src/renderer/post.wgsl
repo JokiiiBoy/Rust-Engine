@@ -14,6 +14,10 @@ struct Post {
     eye: vec4<f32>,    // xyz = camera position
     inv_view_proj: mat4x4<f32>,
     view_proj: mat4x4<f32>,
+    shafts: vec4<f32>,      // xy = sun on screen (uv), z = strength, w = visibility
+    shaft_color: vec4<f32>, // rgb
+    dof: vec4<f32>,         // x = max blur (fraction of height), y = focus distance (<= 0: auto), z = range, w = chromatic aberration
+    spare: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> post: Post;
@@ -155,14 +159,102 @@ fn ambient_occlusion(uv: vec2<f32>) -> f32 {
     return mix(1.0, ao * ao, post.ao.x * fade);
 }
 
+// The scene color, with the red and blue channels pulled apart toward the
+// edges when chromatic aberration is on.
+fn fetch(uv: vec2<f32>) -> vec3<f32> {
+    if post.dof.w <= 0.0 {
+        return textureSampleLevel(scene, scene_sampler, uv, 0.0).rgb;
+    }
+    let off = (uv - 0.5) * post.dof.w * 0.012;
+    let r = textureSampleLevel(scene, linear_sampler, uv + off, 0.0).r;
+    let g = textureSampleLevel(scene, linear_sampler, uv, 0.0).g;
+    let b = textureSampleLevel(scene, linear_sampler, uv - off, 0.0).b;
+    return vec3<f32>(r, g, b);
+}
+
+fn view_distance(uv: vec2<f32>) -> f32 {
+    let d = depth_at(uv);
+    if d >= 1.0 {
+        return 1e4;
+    }
+    return distance(post.eye.xyz, world_at(uv, d));
+}
+
+// Blur radius (in uv units of height) for a point at `dist`.
+fn circle_of_confusion(dist: f32, focus: f32) -> f32 {
+    return clamp(abs(dist - focus) / post.dof.z, 0.0, 1.0) * post.dof.x;
+}
+
+// Depth of field: gathers a disc of samples whose own blur covers this pixel.
+fn depth_of_field(uv: vec2<f32>) -> vec3<f32> {
+    var focus = post.dof.y;
+    if focus <= 0.0 {
+        // Autofocus on the middle of the screen (a small cross, so thin
+        // things don't make it jump).
+        focus = min(min(view_distance(vec2<f32>(0.5, 0.5)), view_distance(vec2<f32>(0.5, 0.47))), view_distance(vec2<f32>(0.5, 0.53)));
+        focus = min(focus, 200.0);
+    }
+    let aspect = post.size.w / max(post.size.z, 1.0);
+    let own = circle_of_confusion(view_distance(uv), focus);
+    let px = 1.0 / post.size.y;
+    var sum = fetch(uv);
+    var weight = 1.0;
+    let max_r = post.dof.x;
+    let n = 40;
+    for (var i = 0; i < n; i++) {
+        let f = (f32(i) + 0.5) / f32(n);
+        let r = sqrt(f) * max_r;
+        let a = f32(i) * 2.3999632;
+        let off = vec2<f32>(cos(a) * aspect, sin(a)) * r;
+        let suv = uv + off;
+        let c = circle_of_confusion(view_distance(suv), focus);
+        // A sample counts if its own blur reaches here; behind-focus samples
+        // can't spill onto sharp foreground.
+        let reach = clamp((c - r) / (px * 2.0) + 1.0, 0.0, 1.0);
+        let w = reach * select(1.0, clamp(c / max(own, 1e-5), 0.0, 1.0), c < own);
+        sum += fetch(suv) * w;
+        weight += w;
+    }
+    return sum / weight;
+}
+
+// Light shafts: march from the pixel toward the sun, collecting the open sky
+// near the sun's disc; anything in front blocks it, leaving dark streaks.
+fn sun_shafts(uv: vec2<f32>) -> vec3<f32> {
+    let sun = post.shafts.xy;
+    let aspect = post.size.z / max(post.size.w, 1.0);
+    let n = 48;
+    let delta = (sun - uv) / f32(n) * 0.9;
+    let jitter = hash(uv * post.size.xy + post.bloom.w);
+    var coord = uv + delta * jitter;
+    var sum = 0.0;
+    var decay = 1.0;
+    for (var i = 0; i < n; i++) {
+        coord += delta;
+        if all(coord >= vec2<f32>(0.0)) && all(coord <= vec2<f32>(1.0)) {
+            let open = select(0.0, 1.0, depth_at(coord) >= 1.0);
+            let r = length((coord - sun) * vec2<f32>(aspect, 1.0));
+            sum += open * exp(-r * 4.0) * decay;
+        }
+        decay *= 0.965;
+    }
+    return post.shaft_color.rgb * sum / f32(n) * post.shafts.z * post.shafts.w * 2.2;
+}
+
 @fragment
 fn fs_post(in: Out) -> @location(0) vec4<f32> {
-    var lin = textureSample(scene, scene_sampler, in.uv).rgb;
+    var lin = fetch(in.uv);
+    if post.dof.x > 0.0 {
+        lin = depth_of_field(in.uv);
+    }
     if post.ao.x > 0.0 {
         lin = lin * ambient_occlusion(in.uv);
     }
     if post.bloom.x > 0.0 {
         lin = lin + bloom_at(in.uv) * post.bloom.x;
+    }
+    if post.shafts.z > 0.0 && post.shafts.w > 0.0 {
+        lin = lin + sun_shafts(in.uv);
     }
     var c = to_srgb(clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0)));
     // Grading: exposure, contrast around mid-grey, saturation, tint.

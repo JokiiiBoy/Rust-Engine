@@ -26,11 +26,15 @@ pub struct RendererConfig {
     pub max_textures: u32,
     /// Nearest-neighbour texture filtering (pixel art) instead of smooth.
     pub pixel_art_textures: bool,
+    /// Shadow cascades allocated (1-4). With more than one, the sun's shadow
+    /// map is split into nested areas around the camera: sharp shadows up
+    /// close and shadows far into the distance. See [`Lighting::shadow_cascades`].
+    pub shadow_cascades: u32,
 }
 
 impl Default for RendererConfig {
     fn default() -> Self {
-        Self { msaa: true, shadow_map_size: SHADOW_MAP_SIZE, texture_size: 128, max_textures: 64, pixel_art_textures: false }
+        Self { msaa: true, shadow_map_size: SHADOW_MAP_SIZE, texture_size: 128, max_textures: 64, pixel_art_textures: false, shadow_cascades: 1 }
     }
 }
 
@@ -76,6 +80,19 @@ pub struct PostSettings {
     pub ao_radius: f32,
     /// Distance from the camera at which the occlusion has faded out.
     pub ao_distance: f32,
+    /// Light shafts (god rays) streaming from the sun or moon past whatever
+    /// blocks it, 0..2 (0 = off).
+    pub sun_shafts: f32,
+    /// Depth of field: blur radius for things far out of focus, as a
+    /// fraction of the screen height (e.g. 0.006; 0 = off).
+    pub dof: f32,
+    /// Distance in meters that is in focus; 0 or less focuses on whatever
+    /// is in the middle of the screen.
+    pub dof_focus: f32,
+    /// How far (meters) from the focus distance things reach full blur.
+    pub dof_range: f32,
+    /// Chromatic aberration toward the screen edges, 0..1 (0 = off).
+    pub chromatic: f32,
 }
 
 impl Default for PostSettings {
@@ -98,6 +115,11 @@ impl Default for PostSettings {
             ao: 0.0,
             ao_radius: 0.6,
             ao_distance: 35.0,
+            sun_shafts: 0.0,
+            dof: 0.0,
+            dof_focus: 0.0,
+            dof_range: 12.0,
+            chromatic: 0.0,
         }
     }
 }
@@ -112,6 +134,9 @@ impl PostSettings {
             || self.bloom > 0.0
             || self.grain > 0.0
             || self.ao > 0.0
+            || self.sun_shafts > 0.0
+            || self.dof > 0.0
+            || self.chromatic > 0.0
             || self.exposure != 1.0
             || self.contrast != 1.0
             || self.saturation != 1.0
@@ -148,8 +173,13 @@ struct PostTargets {
     bind_group: wgpu::BindGroup,
 }
 pub const MAX_POINT_LIGHTS: usize = 32;
-/// Post uniform: 8 vec4s of settings, then the inverse and forward view-projection.
-const POST_UNIFORM_FLOATS: usize = 64;
+/// Most shadow cascades the renderer supports.
+pub const MAX_CASCADES: usize = 4;
+/// Bytes between per-cascade matrices in the shadow pass uniform.
+const CASCADE_STRIDE: u64 = 256;
+/// Post uniform: 8 vec4s of settings, the inverse and forward
+/// view-projection, then 4 more vec4s (shafts, shaft color, depth of field).
+const POST_UNIFORM_FLOATS: usize = 80;
 
 /// Handle to a mesh uploaded with [`Renderer::add_mesh`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -190,7 +220,8 @@ struct PointLightRaw {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LightsUniform {
-    light_view_proj: [[f32; 4]; 4],
+    cascades: [[[f32; 4]; 4]; MAX_CASCADES],
+    cascade_extent: [f32; 4],
     sun_direction: [f32; 4],
     sun_color: [f32; 4],
     ambient_sky: [f32; 4],
@@ -200,6 +231,8 @@ struct LightsUniform {
     fog: [f32; 4],
     sky: [f32; 4],
     atmos: [f32; 4],
+    sky_sun: [f32; 4],
+    sky_params: [f32; 4],
     counts: [u32; 4],
     points: [PointLightRaw; MAX_POINT_LIGHTS],
 }
@@ -231,7 +264,8 @@ pub struct Renderer {
     shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     aura_pipeline: wgpu::RenderPipeline,
-    shadow_view: wgpu::TextureView,
+    shadow_layers: Vec<wgpu::TextureView>,
+    cascade_buffer: wgpu::Buffer,
 
     depth_view: wgpu::TextureView,
     msaa_view: Option<wgpu::TextureView>,
@@ -312,18 +346,37 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let shadow_view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("shadow map"),
-                size: wgpu::Extent3d { width: shadow_size, height: shadow_size, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
+        let cascade_count = config.shadow_cascades.clamp(1, MAX_CASCADES as u32);
+        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow map"),
+            size: wgpu::Extent3d { width: shadow_size, height: shadow_size, depth_or_array_layers: cascade_count },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let shadow_layers: Vec<wgpu::TextureView> = (0..cascade_count)
+            .map(|layer| {
+                shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
             })
-            .create_view(&Default::default());
+            .collect();
+        let cascade_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow cascade matrices"),
+            size: CASCADE_STRIDE * MAX_CASCADES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -355,7 +408,7 @@ impl Renderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -388,7 +441,7 @@ impl Renderer {
         // ---- material textures: one array, layer 0 is plain white ----
         let texture_size = config.texture_size.clamp(4, 2048).next_power_of_two();
         let max_textures = config.max_textures.clamp(1, 256);
-        let config = RendererConfig { texture_size, max_textures, shadow_map_size: shadow_size, ..config };
+        let config = RendererConfig { texture_size, max_textures, shadow_map_size: shadow_size, shadow_cascades: cascade_count, ..config };
         let mip_levels = texture_size.ilog2() + 1;
         let textures = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("material textures"),
@@ -414,11 +467,20 @@ impl Renderer {
             mipmap_filter: filter,
             ..Default::default()
         });
-        // The shadow pass only reads the lights uniform; the shadow map itself
-        // is its render target, so it must not be bound.
+        // The shadow pass only reads its cascade's matrix; the shadow map
+        // itself is its render target, so it must not be bound.
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow layout"),
-            entries: &[uniform_entry(1, wgpu::ShaderStages::VERTEX)],
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(64),
+                },
+                count: None,
+            }],
         });
 
         let main_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -436,7 +498,10 @@ impl Renderer {
         let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow bind group"),
             layout: &shadow_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 1, resource: lights_buffer.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &cascade_buffer, offset: 0, size: wgpu::BufferSize::new(64) }),
+            }],
         });
 
         let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 13 => Float32x4];
@@ -834,7 +899,8 @@ impl Renderer {
             shadow_pipeline,
             sky_pipeline,
             aura_pipeline,
-            shadow_view,
+            shadow_layers,
+            cascade_buffer,
             depth_view,
             msaa_view,
             instance_buffer,
@@ -1127,9 +1193,26 @@ impl Renderer {
         self.post_targets = Some(PostTargets { size, color_view, depth_view, msaa_view, bind_group });
     }
 
-    fn light_view_proj(camera: &Camera, lighting: &Lighting, shadow_size: u32) -> Mat4 {
+    /// Half-sizes of the shadow cascades, smallest first.
+    fn cascade_extents(lighting: &Lighting, count: usize) -> [f32; MAX_CASCADES] {
+        let far = lighting.shadow_extent.max(1.0);
+        let mut out = [far; MAX_CASCADES];
+        if count > 1 {
+            // Each cascade covers about twice the last (4 cascades: 1/10 of
+            // the full extent, then 0.22, 0.46, 1).
+            for (i, e) in out.iter_mut().enumerate().take(count) {
+                *e = far * 0.1f32.powf((count - 1 - i) as f32 / (count - 1) as f32);
+            }
+        }
+        out
+    }
+
+    fn light_view_proj(camera: &Camera, lighting: &Lighting, shadow_size: u32, extent: f32) -> Mat4 {
         let dir = lighting.sun_direction.normalize_or(Vec3::NEG_Y);
-        let extent = lighting.shadow_extent.max(1.0);
+        let extent = extent.max(0.5);
+        // Every cascade shares the depth range of the largest, so tall
+        // casters outside a small cascade still throw their shadow into it.
+        let depth = lighting.shadow_extent.max(extent);
         let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
         // Center the shadow area in front of the camera, snapped to whole
         // shadow-map texels so shadows don't shimmer while moving.
@@ -1140,8 +1223,8 @@ impl Renderer {
         ls.x = (ls.x / texel).round() * texel;
         ls.y = (ls.y / texel).round() * texel;
         let center = basis.inverse().transform_point3(ls);
-        let view = Mat4::look_to_rh(center - dir * extent * 2.0, dir, up);
-        let proj = Mat4::orthographic_rh(-extent, extent, -extent, extent, 0.0, extent * 4.0);
+        let view = Mat4::look_to_rh(center - dir * depth * 2.0, dir, up);
+        let proj = Mat4::orthographic_rh(-extent, extent, -extent, extent, 0.0, depth * 4.0);
         proj * view
     }
 
@@ -1255,8 +1338,20 @@ impl Renderer {
             points[count] = raw;
             count += 1;
         }
+        let cascade_count = (lighting.shadow_cascades.max(1)).min(self.config.shadow_cascades) as usize;
+        let extents = Self::cascade_extents(lighting, cascade_count);
+        let mut cascades = [[[0.0f32; 4]; 4]; MAX_CASCADES];
+        let mut cascade_data = vec![0u8; CASCADE_STRIDE as usize * MAX_CASCADES];
+        for i in 0..cascade_count {
+            let m = Self::light_view_proj(camera, lighting, self.config.shadow_map_size, extents[i]);
+            cascades[i] = m.to_cols_array_2d();
+            let at = i * CASCADE_STRIDE as usize;
+            cascade_data[at..at + 64].copy_from_slice(bytemuck::cast_slice(&m.to_cols_array()));
+        }
+        self.queue.write_buffer(&self.cascade_buffer, 0, &cascade_data);
         let lights = LightsUniform {
-            light_view_proj: Self::light_view_proj(camera, lighting, self.config.shadow_map_size).to_cols_array_2d(),
+            cascades,
+            cascade_extent: extents,
             sun_direction: lighting.sun_direction.normalize_or(Vec3::NEG_Y).extend(lighting.shadows as u32 as f32).into(),
             sun_color: (lighting.sun_color * lighting.sun_intensity).extend(1.0).into(),
             ambient_sky: lighting.ambient_sky.extend(lighting.ambient_intensity).into(),
@@ -1276,29 +1371,34 @@ impl Renderer {
                 lighting.mist_height.max(0.05),
                 lighting.mist_base,
             ],
-            counts: [count as u32, lighting.soft_shadows as u32, 0, 0],
+            sky_sun: match lighting.physical_sky {
+                Some(p) => p.sun.normalize_or(Vec3::Y).extend(1.0).into(),
+                None => [0.0, 1.0, 0.0, 0.0],
+            },
+            sky_params: lighting.physical_sky.map_or([0.0; 4], |p| [p.haze.clamp(0.0, 1.0), p.stars.max(0.0), p.brightness.max(0.0), 0.0]),
+            counts: [count as u32, lighting.soft_shadows as u32, cascade_count as u32, 0],
             points,
         };
         self.queue.write_buffer(&self.lights_buffer, 0, bytemuck::bytes_of(&lights));
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
 
-        // ---- shadow pass ----
-        {
+        // ---- shadow pass: one per cascade ----
+        for (i, layer) in self.shadow_layers.iter().enumerate() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow pass"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_view,
+                    view: layer,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if lighting.shadows {
+            if lighting.shadows && i < cascade_count {
                 pass.set_pipeline(&self.shadow_pipeline);
-                pass.set_bind_group(0, &self.shadow_bind_group, &[]);
+                pass.set_bind_group(0, &self.shadow_bind_group, &[(i as u64 * CASCADE_STRIDE) as u32]);
                 pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
                 for ((_, no_shadow, mesh), range) in &batches {
                     if *no_shadow {
@@ -1356,6 +1456,37 @@ impl Renderer {
             data[..head.len()].copy_from_slice(&head);
             data[32..48].copy_from_slice(&view_proj.inverse().to_cols_array());
             data[48..64].copy_from_slice(&view_proj.to_cols_array());
+            // Where the sun (or moon) is on screen, and how much of it shows.
+            let toward = -lighting.sun_direction.normalize_or(Vec3::NEG_Y);
+            let clip = view_proj * (camera.position + toward * 1000.0).extend(1.0);
+            let (sun_uv, visible) = if clip.w > 0.0 {
+                let ndc = clip.truncate() / clip.w;
+                let uv = [ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5];
+                let off = (uv[0] - 0.5).abs().max((uv[1] - 0.5).abs());
+                let facing = toward.dot(camera.forward()).max(0.0);
+                (uv, (1.0 - ((off - 0.5) / 0.6).clamp(0.0, 1.0)) * facing.sqrt() * (toward.y * 8.0 + 0.3).clamp(0.0, 1.0))
+            } else {
+                ([0.5, 0.5], 0.0)
+            };
+            let sc = lighting.sun_color * lighting.sun_intensity.min(4.0) / 3.0;
+            data[64..80].copy_from_slice(&[
+                sun_uv[0],
+                sun_uv[1],
+                p.sun_shafts.max(0.0),
+                visible,
+                sc.x,
+                sc.y,
+                sc.z,
+                0.0,
+                p.dof.clamp(0.0, 0.05),
+                p.dof_focus,
+                p.dof_range.max(0.05),
+                p.chromatic.clamp(0.0, 1.0),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ]);
             self.queue.write_buffer(&self.post_uniform, 0, bytemuck::cast_slice(&data));
         } else {
             self.post_targets = None;
@@ -1385,7 +1516,7 @@ impl Renderer {
                     // Kept for the ambient occlusion in the post pass.
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if post && self.post.ao > 0.0 { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                        store: if post && (self.post.ao > 0.0 || self.post.sun_shafts > 0.0 || self.post.dof > 0.0) { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
                     }),
                     stencil_ops: None,
                 }),

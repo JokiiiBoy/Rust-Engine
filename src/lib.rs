@@ -69,7 +69,7 @@ pub mod prelude {
     pub use crate::collision::{Axis, Brush, CollisionWorld, Plane, RaySegment, Trace};
     pub use crate::ui::Ui;
     pub use crate::camera::{Camera, FlyCamera};
-    pub use crate::components::{Detail, Lighting, Material, MeshRenderer, PointLight, TextureMapping};
+    pub use crate::components::{Detail, Lighting, Material, MeshRenderer, PhysicalSky, PointLight, TextureMapping};
     pub use crate::sdf::{Sculpt, Shape};
     pub use crate::input::{Input, KeyCode, MouseButton};
     pub use crate::mesh::{srgb, Mesh, Vertex};

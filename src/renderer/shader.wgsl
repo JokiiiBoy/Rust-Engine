@@ -15,7 +15,8 @@ struct PointLight {
 const MAX_POINT_LIGHTS: u32 = 32u;
 
 struct Lights {
-    light_view_proj: mat4x4<f32>,
+    cascades: array<mat4x4<f32>, 4>,
+    cascade_extent: vec4<f32>, // half-size of each cascade in meters
     sun_direction: vec4<f32>, // xyz = direction light travels, w = shadows on
     sun_color: vec4<f32>,
     ambient_sky: vec4<f32>,
@@ -25,13 +26,17 @@ struct Lights {
     fog: vec4<f32>,           // rgb = color, w = density (0 = off)
     sky: vec4<f32>,           // x = cloud texture layer (0 = none), y = scroll speed, z = time, w = scale
     atmos: vec4<f32>,         // x = point light scattering, y = mist density, z = mist height, w = mist base
-    counts: vec4<u32>,        // x = point light count, y = soft shadows
+    sky_sun: vec4<f32>,       // xyz = toward the sun (physical sky), w = physical sky on
+    sky_params: vec4<f32>,    // x = haze, y = stars, z = brightness
+    counts: vec4<u32>,        // x = point light count, y = soft shadows, z = shadow cascades
     points: array<PointLight, 32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<uniform> lights: Lights;
-@group(0) @binding(2) var shadow_map: texture_depth_2d;
+@group(0) @binding(2) var shadow_map: texture_depth_2d_array;
+// Shadow pass only: the matrix of the cascade being drawn.
+@group(0) @binding(6) var<uniform> shadow_cascade: mat4x4<f32>;
 @group(0) @binding(4) var textures: texture_2d_array<f32>;
 @group(0) @binding(5) var texture_sampler: sampler;
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
@@ -92,7 +97,7 @@ fn vs_main(v: VertexIn, i: InstanceIn) -> VertexOut {
 @vertex
 fn vs_shadow(v: VertexIn, i: InstanceIn) -> @builtin(position) vec4<f32> {
     let model = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
-    return lights.light_view_proj * model * vec4<f32>(v.position, 1.0);
+    return shadow_cascade * model * vec4<f32>(v.position, 1.0);
 }
 
 const PI: f32 = 3.14159265;
@@ -131,32 +136,67 @@ fn brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, albedo: vec3<f32>, roughness: 
     return (kd * albedo / PI + specular) * n_dot_l;
 }
 
-fn sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
-    if lights.sun_direction.w < 0.5 {
-        return 1.0;
-    }
-    // Normal-offset to fight acne on surfaces at grazing angles.
-    let slope = 1.0 - max(dot(n, l), 0.0);
-    let offset_pos = world_pos + n * (0.02 + 0.06 * slope);
-    let p = lights.light_view_proj * vec4<f32>(offset_pos, 1.0);
-    let ndc = p.xyz / p.w;
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
-    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0 {
-        return 1.0;
-    }
-    let bias = ndc.z - 0.0015;
+fn cascade_extent(i: u32) -> f32 {
+    return lights.cascade_extent[i];
+}
+
+// Shadow from one cascade; uv/ref already projected.
+fn sample_cascade(i: u32, uv: vec2<f32>, depth_ref: f32) -> f32 {
     if lights.counts.y == 0u {
         // Hard, pixel-edged shadows (old-school look).
-        return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, bias);
+        return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, i32(i), depth_ref);
     }
     let texel = 1.0 / f32(textureDimensions(shadow_map).x);
     var sum = 0.0;
     for (var x = -1; x <= 1; x++) {
         for (var y = -1; y <= 1; y++) {
-            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * texel, bias);
+            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * texel, i32(i), depth_ref);
         }
     }
     return sum / 9.0;
+}
+
+// Projects into cascade i: xy = shadow-map uv, z = compare depth, w = how far
+// inside the cascade (0 at its edge, 0.5 in the middle; < 0 outside).
+fn cascade_coords(i: u32, world_pos: vec3<f32>, n: vec3<f32>, slope: f32) -> vec4<f32> {
+    // Normal offset against acne, sized to this cascade's texels.
+    let texel = 2.0 * cascade_extent(i) / f32(textureDimensions(shadow_map).x);
+    let offset_pos = world_pos + n * texel * (0.7 + 2.0 * slope);
+    let p = lights.cascades[i] * vec4<f32>(offset_pos, 1.0);
+    let ndc = p.xyz / p.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5);
+    let inside = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    return vec4<f32>(uv, ndc.z - 0.0015, select(inside, -1.0, ndc.z > 1.0));
+}
+
+fn sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+    if lights.sun_direction.w < 0.5 {
+        return 1.0;
+    }
+    let slope = 1.0 - max(dot(n, l), 0.0);
+    let count = max(lights.counts.z, 1u);
+    // The smallest cascade that holds the point; near its edge, fade into
+    // the next one so the switch doesn't show.
+    for (var i = 0u; i < count; i++) {
+        let c = cascade_coords(i, world_pos, n, slope);
+        if c.w <= 0.002 {
+            continue;
+        }
+        let s = sample_cascade(i, c.xy, c.z);
+        let band = 0.08;
+        if c.w < band && i + 1u < count {
+            let c2 = cascade_coords(i + 1u, world_pos, n, slope);
+            if c2.w > 0.002 {
+                return mix(sample_cascade(i + 1u, c2.xy, c2.z), s, c.w / band);
+            }
+        }
+        if c.w < band && i + 1u == count {
+            // Fade out at the outer edge of the shadowed area.
+            return mix(1.0, s, c.w / band);
+        }
+        return s;
+    }
+    return 1.0;
 }
 
 // Exponential-squared distance fog.
@@ -244,6 +284,118 @@ fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> v
     return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - cos_theta, 5.0);
 }
 
+// ---- Physical sky: single scattering by air (Rayleigh) and haze (Mie) ----
+
+const EARTH_R: f32 = 6360.0; // km
+const ATMOS_R: f32 = 6420.0;
+const BETA_R: vec3<f32> = vec3<f32>(5.8e-3, 13.5e-3, 33.1e-3); // per km
+const H_R: f32 = 8.0;
+const H_M: f32 = 1.2;
+
+// Distance along the ray from `o` (km, planet centered) to the top of the atmosphere.
+fn atmos_exit(o: vec3<f32>, d: vec3<f32>) -> f32 {
+    let b = dot(o, d);
+    let c = dot(o, o) - ATMOS_R * ATMOS_R;
+    return -b + sqrt(max(b * b - c, 0.0));
+}
+
+// Scattered sunlight arriving along `dir` (unit sun irradiance), using
+// `steps` samples along the view ray and 3 toward the sun.
+fn scatter_sky(dir_in: vec3<f32>, steps: i32) -> vec3<f32> {
+    let sun = normalize(lights.sky_sun.xyz);
+    let haze = lights.sky_params.x;
+    let beta_m = vec3<f32>(4e-3 + 26e-3 * haze);
+    let g = 0.72 + 0.14 * haze;
+    // Below the horizon: look at the horizon line (ground is drawn separately).
+    let dir = normalize(vec3<f32>(dir_in.x, max(dir_in.y, 0.0), dir_in.z));
+    let origin = vec3<f32>(0.0, EARTH_R + 0.3, 0.0);
+    let len = atmos_exit(origin, dir);
+    let step = len / f32(steps);
+    var opt_r = 0.0;
+    var opt_m = 0.0;
+    var sum_r = vec3<f32>(0.0);
+    var sum_m = vec3<f32>(0.0);
+    for (var i = 0; i < steps; i++) {
+        let p = origin + dir * (f32(i) + 0.5) * step;
+        let h = length(p) - EARTH_R;
+        let hr = exp(-h / H_R) * step;
+        let hm = exp(-h / H_M) * step;
+        opt_r += hr;
+        opt_m += hm;
+        // Toward the sun.
+        let up = p / length(p);
+        let sun_len = atmos_exit(p, sun);
+        let sun_step = sun_len / 3.0;
+        var lr = 0.0;
+        var lm = 0.0;
+        for (var j = 0; j < 3; j++) {
+            let q = p + sun * (f32(j) + 0.5) * sun_step;
+            let qh = max(length(q) - EARTH_R, 0.0);
+            lr += exp(-qh / H_R) * sun_step;
+            lm += exp(-qh / H_M) * sun_step;
+        }
+        // The planet's shadow, softened a little at the terminator.
+        let lit = smoothstep(-0.12, 0.02, dot(up, sun) + 0.02);
+        let tau = BETA_R * (opt_r + lr) + beta_m * 1.1 * (opt_m + lm);
+        let att = exp(-tau) * lit;
+        sum_r += att * hr;
+        sum_m += att * hm;
+    }
+    let mu = dot(dir, sun);
+    let phase_r = 3.0 / (16.0 * PI) * (1.0 + mu * mu);
+    let gg = g * g;
+    let phase_m = 3.0 / (8.0 * PI) * ((1.0 - gg) * (1.0 + mu * mu)) / ((2.0 + gg) * pow(1.0 + gg - 2.0 * g * mu, 1.5));
+    return (sum_r * BETA_R * phase_r + sum_m * beta_m * phase_m) * 22.0;
+}
+
+fn hash_dir(p: vec3<f32>) -> f32 {
+    return hash31(p);
+}
+
+// Stars, a moon and the sun disc over the scattered sky; `color` is in HDR.
+fn sky_bodies(dir: vec3<f32>, color: vec3<f32>, with_stars: bool) -> vec3<f32> {
+    let sun = normalize(lights.sky_sun.xyz);
+    var c = color;
+    let night = smoothstep(0.02, -0.16, sun.y);
+    if with_stars && dir.y > 0.0 && night > 0.0 && lights.sky_params.y > 0.0 {
+        // Stars: one per cell of a fine grid on the sky dome, some brighter.
+        let cell = floor(dir * 260.0);
+        let h = hash_dir(cell);
+        let center = (cell + 0.5 + (vec3<f32>(hash_dir(cell + 7.1), hash_dir(cell + 3.3), hash_dir(cell + 5.7)) - 0.5) * 0.6) / 260.0;
+        let d = length(dir - normalize(center)) * 260.0;
+        let twinkle = 0.75 + 0.25 * sin(lights.sky.z * (2.0 + h * 5.0) + h * 40.0);
+        let star = smoothstep(0.35, 0.0, d) * step(0.985, h) * (0.4 + 3.0 * pow((h - 0.985) / 0.015, 3.0)) * twinkle;
+        let tint = mix(vec3<f32>(0.75, 0.85, 1.0), vec3<f32>(1.0, 0.85, 0.7), hash_dir(cell + 1.9));
+        c += tint * star * night * lights.sky_params.y * smoothstep(0.0, 0.15, dir.y);
+    }
+    // The moon, opposite the sun.
+    let moon_dir = normalize(-sun + vec3<f32>(0.0, 0.25, 0.0));
+    let m = dot(dir, moon_dir);
+    if moon_dir.y > -0.05 {
+        let disc = smoothstep(0.99985, 0.99992, m);
+        // Craters: a few darker patches across the disc.
+        let spot = noise3(dir * 900.0) * 0.35 + 0.65;
+        c += vec3<f32>(0.9, 0.92, 1.0) * disc * spot * 1.6 * night + vec3<f32>(0.25, 0.3, 0.45) * pow(max(m, 0.0), 600.0) * 0.6 * night;
+    }
+    // The sun disc, reddened like the sunlight, limb-darkened.
+    let s = dot(dir, sun);
+    let disc = smoothstep(0.99990, 0.99995, s);
+    let limb = 0.6 + 0.4 * smoothstep(0.99990, 1.0, s);
+    c += lights.sun_color.rgb * disc * limb * 30.0 * smoothstep(-0.02, 0.02, sun.y) * smoothstep(-0.01, 0.0, dir.y);
+    return c;
+}
+
+// Physical sky radiance in a direction (HDR, before tonemapping).
+fn physical_sky(dir: vec3<f32>, steps: i32) -> vec3<f32> {
+    var c = scatter_sky(dir, steps) * lights.sky_params.z;
+    // Below the horizon: fade into a dim ground haze.
+    let ground = lights.ambient_ground.rgb * 0.25 * (0.2 + c.g);
+    c = mix(c, ground + c * 0.35, smoothstep(0.0, -0.08, dir.y));
+    // A faint airglow so night skies aren't pure black.
+    c += vec3<f32>(0.004, 0.006, 0.012) * lights.sky_params.y;
+    return c;
+}
+
 // Sky gradient (no sun disc); also used as a cheap environment map.
 fn sky_color(dir: vec3<f32>) -> vec3<f32> {
     if dir.y >= 0.0 {
@@ -312,7 +464,7 @@ fn fbm3(p: vec3<f32>) -> f32 {
 // 1 noise (stone, snow, plaster), 2 woven fabric, 3 wood grain along Y,
 // 4 fur and hair strands along Y, 5 hammered metal.
 fn detail_height(kind: f32, p: vec3<f32>) -> f32 {
-    if kind < 0.5 {
+    if kind < 0.5 || kind > 6.5 {
         return 0.5;
     } else if kind < 1.5 {
         return fbm3(p);
@@ -329,6 +481,65 @@ fn detail_height(kind: f32, p: vec3<f32>) -> f32 {
     }
     let c = noise3(p * 0.5);
     return 1.0 - pow(abs(c * 2.0 - 1.0), 0.5);
+}
+
+// Wave slopes (d height / dx, d height / dz) at p: a handful of directional
+// waves of different lengths drifting in the wind, plus fine ripples.
+// `footprint` is the pixel's size in meters: waves shorter than a few pixels
+// are faded out so distant water doesn't shimmer.
+fn water_slope(p: vec2<f32>, t: f32, scale: f32, footprint: f32) -> vec2<f32> {
+    var slope = vec2<f32>(0.0);
+    var amp = 0.06;
+    var freq = 0.55 / scale;
+    var a = 0.6;
+    for (var i = 0; i < 6; i++) {
+        let d = vec2<f32>(cos(a), sin(a));
+        let speed = sqrt(9.8 / freq) * 0.35;
+        let phase = dot(d, p) * freq + t * speed * freq;
+        // Sharper crests than a plain sine.
+        let w = exp(sin(phase) - 1.0);
+        let keep = clamp(1.6 - footprint * freq * 1.6, 0.0, 1.0);
+        slope += d * (w * cos(phase) * amp * freq) * keep;
+        amp *= 0.68;
+        freq *= 1.75;
+        a += 2.39;
+    }
+    let r = p * 3.1 / scale;
+    let e = 0.05;
+    let n0 = noise3(vec3<f32>(r, t * 0.6));
+    let nx = noise3(vec3<f32>(r + vec2<f32>(e, 0.0), t * 0.6));
+    let nz = noise3(vec3<f32>(r + vec2<f32>(0.0, e), t * 0.6));
+    slope += vec2<f32>(nx - n0, nz - n0) / e * 0.012 * clamp(1.6 - footprint * 3.1 / scale * 3.0, 0.0, 1.0);
+    return slope;
+}
+
+fn sky_env(dir: vec3<f32>) -> vec3<f32> {
+    if lights.sky_sun.w > 0.5 {
+        return sky_bodies(dir, physical_sky(dir, 6), false);
+    }
+    return sky_color(dir);
+}
+
+// Water: reflections of the sky with Fresnel, sun glints and a deep body color.
+fn shade_water(p: vec3<f32>, deep: vec3<f32>, strength: f32, scale: f32, footprint: f32) -> vec3<f32> {
+    let t = lights.sky.z;
+    let slope = water_slope(p.xz, t, max(scale, 0.05), footprint) * strength;
+    let n = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
+    let v = normalize(camera.position.xyz - p);
+    let n_dot_v = max(dot(n, v), 0.0);
+    let fresnel = 0.02 + 0.98 * pow(1.0 - n_dot_v, 5.0);
+    var r = reflect(-v, n);
+    r.y = abs(r.y);
+    let reflection = sky_env(r);
+    let l = normalize(-lights.sun_direction.xyz);
+    let shadow = sun_shadow(p, vec3<f32>(0.0, 1.0, 0.0), l);
+    // Light scattered inside the water, brighter on wave faces toward the sun.
+    let hemi = mix(lights.ambient_ground.rgb, lights.ambient_sky.rgb, 0.8) * lights.ambient_sky.w;
+    let sss = pow(max(dot(v, -l), 0.0), 4.0) * max(slope.x * l.x + slope.y * l.z, 0.0) * 6.0;
+    let body = deep * (hemi * 1.4 + lights.sun_color.rgb * (max(l.y, 0.0) * 0.18 + sss) * shadow);
+    let spec = brdf(n, v, l, vec3<f32>(0.0), 0.06, 0.0) * lights.sun_color.rgb * shadow;
+    let ldr_reflection = select(reflection, aces(reflection), lights.sky_sun.w > 0.5);
+    return aces(body * (1.0 - fresnel) + spec) + ldr_reflection * fresnel;
 }
 
 // Auras: seen through walls, a faint fill with a bright glowing silhouette.
@@ -355,7 +566,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Pattern 6 = per vertex: the vertex color's alpha picks it (see mesh::with_detail).
     let picked = round(in.color.a * 10.0);
     // Plain vertex colors (alpha 1) get no relief.
-    let kind = select(in.detail.x, select(picked, 0.0, picked > 5.5), in.detail.x > 5.5);
+    let kind = select(in.detail.x, select(picked, 0.0, picked > 5.5), in.detail.x > 5.5 && in.detail.x < 6.5);
     let height = detail_height(kind, pattern_pos);
     let dpx = dpdx(in.world_pos);
     let dpy = dpdy(in.world_pos);
@@ -364,6 +575,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Mesh-to-world size, so the relief keeps its depth on scaled meshes.
     let to_world = select(length(dpx) / max(length(lpx), 1e-8), 1.0, world_mapped);
     let bump_h = height * in.detail.y * 0.35 / max(in.detail.z, 1e-3) * to_world;
+    // Pixel size in meters (for water wave filtering).
+    let footprint = max(length(dpx), length(dpy));
     let dhx = dpdx(bump_h);
     let dhy = dpdy(bump_h);
     // Texture: extra.z = layer (0 = plain white), extra.w = scale; positive
@@ -398,6 +611,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(atmosphere(albedo, in.world_pos), 1.0);
     }
     var n = normalize(in.normal);
+    if kind > 6.5 {
+        return vec4<f32>(atmosphere(shade_water(in.world_pos, albedo, in.detail.y, in.detail.z, footprint), in.world_pos), 1.0);
+    }
     if kind > 0.5 && in.detail.y > 0.0 {
         let r1 = cross(dpy, n);
         let r2 = cross(n, dpx);
@@ -465,6 +681,15 @@ fn vs_sky(@builtin(vertex_index) idx: u32) -> SkyOut {
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let far = camera.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
     let dir = normalize(far.xyz / far.w - camera.position.xyz);
+    if lights.sky_sun.w > 0.5 {
+        var c = aces(sky_bodies(dir, physical_sky(dir, 12), true));
+        let haze_p = pow(1.0 - abs(dir.y), 6.0) * min(lights.fog.w * 40.0, 1.0);
+        c = mix(c, lights.fog.rgb, haze_p);
+        let far_p = camera.position.xyz + dir * 90.0;
+        c = mix(c, lights.fog.rgb, mist_factor(camera.position.xyz, far_p));
+        c += light_scatter(camera.position.xyz, dir, 90.0);
+        return vec4<f32>(c, 1.0);
+    }
     var color = sky_color(dir);
     // Optional two-layer scrolling cloud texture (Quake-style sky dome).
     let flat_uv = dir.xz / (abs(dir.y) + 0.3);
