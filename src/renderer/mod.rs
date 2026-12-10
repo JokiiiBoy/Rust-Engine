@@ -1184,13 +1184,32 @@ impl Renderer {
     /// Resample to the layer size and upload with a full mip chain.
     fn write_layer(&mut self, layer: u32, rgba: &[u8], width: u32, height: u32) {
         let size = self.config.texture_size;
-        // Nearest resample to the layer size.
+        // Resample to the layer size: bilinear (wrapping) when enlarging a
+        // smooth texture, so it doesn't turn blocky; nearest otherwise.
         let mut level: Vec<u8> = Vec::with_capacity((size * size * 4) as usize);
+        let smooth = !self.config.pixel_art_textures && (width < size || height < size);
         for y in 0..size {
             for x in 0..size {
-                let (sx, sy) = (x * width / size, y * height / size);
-                let i = ((sy * width + sx) * 4) as usize;
-                level.extend_from_slice(&rgba[i..i + 4]);
+                if smooth {
+                    let fx = (x as f32 + 0.5) * width as f32 / size as f32 - 0.5;
+                    let fy = (y as f32 + 0.5) * height as f32 / size as f32 - 0.5;
+                    let (x0, y0) = (fx.floor(), fy.floor());
+                    let (tx, ty) = (fx - x0, fy - y0);
+                    let at = |xi: f32, yi: f32, c: usize| {
+                        let xi = (xi as i64).rem_euclid(width as i64) as usize;
+                        let yi = (yi as i64).rem_euclid(height as i64) as usize;
+                        rgba[(yi * width as usize + xi) * 4 + c] as f32
+                    };
+                    for c in 0..4 {
+                        let top = at(x0, y0, c) * (1.0 - tx) + at(x0 + 1.0, y0, c) * tx;
+                        let bottom = at(x0, y0 + 1.0, c) * (1.0 - tx) + at(x0 + 1.0, y0 + 1.0, c) * tx;
+                        level.push((top * (1.0 - ty) + bottom * ty).round() as u8);
+                    }
+                } else {
+                    let (sx, sy) = (x * width / size, y * height / size);
+                    let i = ((sy * width + sx) * 4) as usize;
+                    level.extend_from_slice(&rgba[i..i + 4]);
+                }
             }
         }
         let mut dim = size;
@@ -1385,9 +1404,14 @@ impl Renderer {
                     ],
                     detail: [
                         m.detail as u32 as f32,
-                        if m.detail == Detail::None { 0.0 } else { m.detail_strength.max(0.0) },
+                        match m.detail {
+                            Detail::None => 0.0,
+                            Detail::Layers => m.texture_bump.max(0.0),
+                            _ => m.detail_strength.max(0.0),
+                        },
                         m.detail_scale.max(1e-3),
-                        (m.texture_mapping == TextureMapping::Triplanar && m.texture.is_some()) as u32 as f32,
+                        // Triplanar flag, plus relief depth above 1.
+                        if m.texture_mapping == TextureMapping::Triplanar && m.texture.is_some() { 1.0 + m.texture_bump.max(0.0) } else { 0.0 },
                     ],
                     wind: [m.wind.max(0.0), cutout, m.translucency.max(0.0), r.cull_distance.max(0.0)],
                 },

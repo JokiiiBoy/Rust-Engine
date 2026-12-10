@@ -38,6 +38,12 @@ pub enum Detail {
     /// Fresnel and sun glints. Strength scales the waves, scale their size
     /// (see [`Material::water`]).
     Water,
+    /// Layered terrain: three textures in a row (the material's texture and
+    /// the next two added), projected in world space and chosen per vertex
+    /// by the vertex color's alpha: 0 = first, 0.5 = second, 1 = third.
+    /// Where they meet, the higher (brighter) parts of each win, so rock
+    /// breaks through soil. See [`Material::layered`].
+    Layers,
 }
 use glam::{Vec3, Vec4};
 
@@ -81,6 +87,10 @@ pub struct Material {
     /// Sunlight shining through thin surfaces such as leaves and grass (0 =
     /// none, ~0.5-1 for foliage): they glow when lit from behind.
     pub translucency: f32,
+    /// Relief from the texture (0 = flat): its bright parts stand out, dark
+    /// cracks sink in, by this depth (mesh units for triplanar textures,
+    /// meters for layered terrain). Works with triplanar and layered textures.
+    pub texture_bump: f32,
 }
 
 impl Default for Material {
@@ -98,6 +108,7 @@ impl Default for Material {
             wind: 0.0,
             cutout: 0.0,
             translucency: 0.0,
+            texture_bump: 0.0,
         }
     }
 }
@@ -132,6 +143,26 @@ impl Material {
     pub fn with_cutout(mut self, threshold: f32) -> Self {
         self.cutout = threshold;
         self
+    }
+    /// Relief from the texture's brightness, `depth` deep (see
+    /// [`Material::texture_bump`]).
+    pub fn with_texture_bump(mut self, depth: f32) -> Self {
+        self.texture_bump = depth;
+        self
+    }
+    /// Layered terrain from three textures added one after another
+    /// (`first` and the next two), tiling every `tile_size` meters, picked
+    /// per vertex by the vertex color's alpha (see [`Detail::Layers`]).
+    pub fn layered(first: TextureHandle, tile_size: f32) -> Self {
+        Self {
+            base_color: Vec4::ONE,
+            roughness: 0.9,
+            texture: Some(first),
+            texture_mapping: TextureMapping::World,
+            texture_scale: tile_size,
+            detail: Detail::Layers,
+            ..Default::default()
+        }
     }
     /// Let sunlight through from behind, for leaves and grass (0-1).
     pub fn with_translucency(mut self, amount: f32) -> Self {

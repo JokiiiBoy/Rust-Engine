@@ -31,8 +31,13 @@ fn height(x: f32, z: f32) -> f32 {
     // The ruins' headland.
     let rise = 4.5 * (1.0 - smooth(6.0, 20.0, Vec2::new(x - 24.0, z - 6.0).length()));
     // Mountains toward the far edges.
-    let edge = smooth(70.0, 120.0, Vec2::new(x, z).length()) * 30.0 * (0.7 + 0.3 * fbm(p * 0.03));
-    2.0 + hills + bowl + rise + edge
+    let edge_t = smooth(70.0, 120.0, Vec2::new(x, z).length());
+    // Ridged, eroded-looking slopes on the mountains.
+    let ridges = (1.0 - fbm(p * 0.045 + Vec3::splat(2.0)).abs()).powi(3) * 7.0;
+    let edge = edge_t * (30.0 * (0.7 + 0.3 * fbm(p * 0.03)) + ridges);
+    // Small lumps and hollows, so the ground isn't perfectly smooth.
+    let lumps = fbm(p * 0.22 + Vec3::splat(9.0)) * 0.35 + fbm(p * 0.6) * 0.08;
+    2.0 + hills + bowl + rise + edge + lumps
 }
 
 fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
@@ -68,28 +73,27 @@ fn gallery_spot() -> Vec3 {
     best.1
 }
 
+/// The terrain: a fine heightfield whose vertex colors tint the ground
+/// textures, and whose vertex alpha picks the texture layer: 0 sand, 0.5
+/// meadow soil, 1 rock.
 fn terrain_mesh() -> Mesh {
-    let mut m = Mesh::heightfield(320.0, 320.0, 220, height);
+    let mut m = Mesh::heightfield(320.0, 320.0, 400, height);
     for v in &mut m.vertices {
         let y = v.position[1];
         let n = Vec3::from(v.normal);
         let steep = 1.0 - n.y;
         let p = Vec3::from(v.position);
-        let var = fbm(p * 0.15) * 0.5 + 0.5;
-        let sand = srgb(0.62, 0.56, 0.42).lerp(srgb(0.74, 0.68, 0.52), smooth(0.0, 0.8, y - WATER_LEVEL));
-        let grass = meadow_color(p.x, p.z);
-        let rock = srgb(0.42, 0.40, 0.38).lerp(srgb(0.55, 0.52, 0.48), var);
-        let snow = srgb(0.92, 0.93, 0.96);
-        let mut c = grass;
-        c = c.lerp(sand, 1.0 - smooth(0.3, 1.2, y - WATER_LEVEL));
-        // Bare earth where the slope steepens, then rock.
-        c = c.lerp(srgb(0.36, 0.3, 0.22), smooth(0.14, 0.26, steep) * 0.7);
-        c = c.lerp(rock, smooth(0.22, 0.4, steep));
-        c = c.lerp(snow, smooth(27.0, 32.0, y + var * 3.0) * (1.0 - smooth(0.45, 0.6, steep)));
+        // Meadow tint relative to the soil texture's own green.
+        let tint = Vec4::ONE.lerp(meadow_color(p.x, p.z) / srgb(0.3, 0.42, 0.16), 0.55);
+        let sand = 1.0 - smooth(0.3, 1.1, y - WATER_LEVEL + fbm(p * 0.3) * 0.25);
+        let rock = smooth(0.27, 0.45, steep + fbm(p * 0.2) * 0.06).max(smooth(23.0, 31.0, y + fbm(p * 0.08) * 4.0) * 0.9);
+        let mut a = 0.5 * (1.0 - sand);
+        a += (1.0 - a) * rock;
+        let mut c = tint.lerp(Vec4::ONE, sand.max(rock));
         // Wet ground along the waterline: darker and a little cooler.
-        let wet = 1.0 - smooth(0.05, 0.4, y - WATER_LEVEL);
-        c = (c * (1.0 - 0.42 * wet) * Vec4::new(1.0, 1.0, 1.06, 1.0)).with_w(1.0).lerp(c, 1.0 - wet);
-        v.color = c.into();
+        let wet = 1.0 - smooth(0.05, 0.45, y - WATER_LEVEL);
+        c = c.lerp(c * Vec4::new(0.55, 0.57, 0.62, 1.0), wet);
+        v.color = [c.x, c.y, c.z, a.clamp(0.0, 1.0)];
     }
     m
 }
@@ -106,8 +110,9 @@ fn meadow_color(x: f32, z: f32) -> Vec4 {
     lush.lerp(dry, smooth(0.45, 0.75, broad) * 0.8).lerp(dark, smooth(0.5, 0.8, patch) * 0.6) * (0.92 + fine * 0.16)
 }
 
+/// Stone vertex color: near white, the stone texture brings the color.
 fn stone() -> Vec4 {
-    srgb(0.62, 0.58, 0.52)
+    srgb(0.95, 0.93, 0.9)
 }
 
 /// A weathered column, broken off at `height`.
@@ -118,6 +123,14 @@ fn column(height: f32, seed: u32) -> Mesh {
     // A jagged break at the top.
     let tilt = Quat::from_rotation_x(0.35 + hash(seed) * 0.3) * Quat::from_rotation_z(hash(seed + 1) * 0.5 - 0.25);
     s.subtract(Shape::rounded_box(Vec3::new(2.0, 1.0, 2.0), 0.0)).at(Vec3::new(0.0, 0.3 + height + 0.35, 0.0)).rotated(tilt).noise(0.06, 2.5);
+    // Joints between the stacked drums, worn back a little.
+    let mut y = 0.3 + 0.8 + hash(seed + 5) * 0.4;
+    while y < height {
+        s.subtract(Shape::torus(0.52, 0.05)).at(Vec3::new(0.0, y, 0.0)).blend(0.03).noise(0.02, 6.0);
+        y += 0.85 + hash((y * 10.0) as u32 + seed) * 0.4;
+    }
+    // Moss creeping up from the ground, darker on the shady side.
+    s.paint(Shape::ellipsoid(Vec3::new(0.95, 0.75, 0.95)), srgb(0.45, 0.52, 0.32)).at(Vec3::new(0.15, 0.1, -0.2)).noise(0.25, 2.5);
     // Flutes running up the shaft.
     for k in 0..10 {
         let a = k as f32 / 10.0 * std::f32::consts::TAU;
@@ -136,16 +149,25 @@ fn arch() -> Mesh {
     s.subtract(Shape::rounded_box(Vec3::new(8.0, 4.0, 3.0), 0.0)).at(Vec3::new(0.0, 2.0, 0.0)).blend(0.0);
     s.add(Shape::rounded_box(Vec3::new(0.7, 4.0, 1.0), 0.06), stone()).at(Vec3::new(-2.2, 2.0, 0.0));
     s.add(Shape::rounded_box(Vec3::new(0.7, 4.0, 1.0), 0.06), stone()).at(Vec3::new(2.2, 2.0, 0.0));
-    s.add(Shape::rounded_box(Vec3::new(0.7, 0.9, 1.1), 0.08), srgb(0.55, 0.5, 0.44)).at(Vec3::new(0.0, 6.55, 0.0)).blend(0.05);
+    s.add(Shape::rounded_box(Vec3::new(0.7, 0.9, 1.1), 0.08), srgb(0.85, 0.82, 0.78)).at(Vec3::new(0.0, 6.55, 0.0)).blend(0.05);
+    // Joints between the blocks of the piers.
+    for x in [-2.2f32, 2.2] {
+        for k in 1..5 {
+            s.subtract(Shape::rounded_box(Vec3::new(1.2, 0.05, 1.3), 0.02)).at(Vec3::new(x, k as f32 * 0.82, 0.0)).noise(0.015, 5.0);
+        }
+    }
+    for x in [-2.2f32, 2.2] {
+        s.paint(Shape::ellipsoid(Vec3::new(1.0, 0.8, 1.0)), srgb(0.45, 0.52, 0.32)).at(Vec3::new(x, 0.0, 0.0)).noise(0.25, 2.5);
+    }
     s.mesh(0.07)
 }
 
 fn boulder(seed: u32) -> Mesh {
     let mut s = Sculpt::new();
-    s.add(Shape::ellipsoid(Vec3::new(1.3, 0.8, 1.0)), srgb(0.48, 0.46, 0.43)).noise(0.22, 1.3);
-    s.add(Shape::ellipsoid(Vec3::new(0.8, 0.6, 0.7)), srgb(0.5, 0.48, 0.44)).at(Vec3::new(0.7 * (hash(seed) - 0.5), 0.4, 0.5)).blend(0.4).noise(0.15, 2.0);
+    s.add(Shape::ellipsoid(Vec3::new(1.3, 0.8, 1.0)), srgb(0.95, 0.95, 0.95)).noise(0.22, 1.3);
+    s.add(Shape::ellipsoid(Vec3::new(0.8, 0.6, 0.7)), srgb(0.9, 0.9, 0.9)).at(Vec3::new(0.7 * (hash(seed) - 0.5), 0.4, 0.5)).blend(0.4).noise(0.15, 2.0);
     // Moss on top.
-    s.paint(Shape::ellipsoid(Vec3::new(1.4, 0.4, 1.1)), srgb(0.28, 0.4, 0.17)).at(Vec3::new(0.0, 0.75, 0.0)).noise(0.2, 2.5);
+    s.paint(Shape::ellipsoid(Vec3::new(1.4, 0.4, 1.1)), srgb(0.45, 0.6, 0.3)).at(Vec3::new(0.0, 0.75, 0.0)).noise(0.2, 2.5);
     s.mesh(0.08)
 }
 
@@ -155,14 +177,17 @@ fn boulder(seed: u32) -> Mesh {
 struct Canvas {
     n: usize,
     px: Vec<[f32; 4]>,
+    /// Strokes crossing an edge continue on the other side (tileable).
+    wrap: bool,
 }
 
 impl Canvas {
     fn new(n: usize, bleed: Vec3) -> Self {
-        Self { n, px: vec![[bleed.x, bleed.y, bleed.z, 0.0]; n * n] }
+        Self { n, px: vec![[bleed.x, bleed.y, bleed.z, 0.0]; n * n], wrap: false }
     }
 
     fn put(&mut self, x: i32, y: i32, cover: f32, color: Vec3) {
+        let (x, y) = if self.wrap { (x.rem_euclid(self.n as i32), y.rem_euclid(self.n as i32)) } else { (x, y) };
         if x < 0 || y < 0 || x >= self.n as i32 || y >= self.n as i32 || cover <= 0.0 {
             return;
         }
@@ -353,7 +378,7 @@ fn sphere_dir(seed: u32) -> Vec3 {
 /// (drawn with the needle texture). Returns (trunk, boughs).
 fn pine(seed: u32) -> (Mesh, Mesh) {
     let mut s = Sculpt::new();
-    let bark = srgb(0.3, 0.22, 0.16);
+    let bark = srgb(0.9, 0.88, 0.86);
     let h = 8.0 + hash(seed) * 4.0;
     s.add(Shape::capsule(Vec3::new(0.0, -0.3, 0.0), Vec3::new(0.0, h, 0.0), 0.3, 0.05), bark).noise(0.03, 5.0);
     let trunk = s.mesh(0.08);
@@ -396,7 +421,7 @@ fn pine(seed: u32) -> (Mesh, Mesh) {
 /// one soft mass; the inside of the crown is darker. Returns (wood, leaves).
 fn leafy_tree(seed: u32) -> (Mesh, Mesh) {
     let mut s = Sculpt::new();
-    let bark = srgb(0.34, 0.29, 0.24);
+    let bark = srgb(0.82, 0.84, 0.82);
     let h = 3.0 + hash(seed) * 1.4;
     s.add(Shape::capsule(Vec3::new(0.0, -0.3, 0.0), Vec3::new(0.0, h, 0.0), 0.34, 0.2), bark).noise(0.04, 3.0);
     let crown = Vec3::new(0.0, h + 2.4, 0.0);
@@ -507,22 +532,215 @@ fn flower_clump(seed: u32, petal: Vec4) -> Mesh {
     m
 }
 
-/// A gentle grey grain multiplied over the terrain colors.
-fn ground_texture() -> Vec<u8> {
-    let n = 512;
-    let mut px = Vec::with_capacity(n * n * 4);
-    for y in 0..n {
-        for x in 0..n {
-            // Tileable: sample a torus in 4D-ish by wrapping the coordinates.
-            let (u, v) = (x as f32 / n as f32 * std::f32::consts::TAU, y as f32 / n as f32 * std::f32::consts::TAU);
-            let p = Vec3::new(u.cos() * 2.0, u.sin() * 2.0 + v.cos() * 2.0, v.sin() * 2.0);
-            let g = fbm(p * 1.3) * 0.45 + fbm(p * 6.0) * 0.3 + fbm(p * 24.0) * 0.25;
-            let value = (0.9 + g * 0.3).clamp(0.0, 1.0);
-            let b = (value * 255.0) as u8;
-            px.extend_from_slice(&[b, b, b, 255]);
+// ---- Tileable procedural material textures ----
+
+/// Size of the ground, rock, stone and bark textures.
+const MAT_TEX: usize = 1024;
+
+/// A lattice value that repeats every (px, py) cells.
+fn lattice(ix: i32, iy: i32, px: i32, py: i32, seed: u32) -> f32 {
+    let (x, y) = (ix.rem_euclid(px) as u32, iy.rem_euclid(py) as u32);
+    hash(x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663) ^ seed.wrapping_mul(83_492_791))
+}
+
+/// Smooth value noise over (u, v) in 0..1, repeating, with (px, py) cells.
+fn pnoise(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    let (x, y) = (u * px as f32, v * py as f32);
+    let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+    let (fx, fy) = (x - x.floor(), y - y.floor());
+    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let a = lattice(ix, iy, px, py, seed);
+    let b = lattice(ix + 1, iy, px, py, seed);
+    let c = lattice(ix, iy + 1, px, py, seed);
+    let d = lattice(ix + 1, iy + 1, px, py, seed);
+    let top = a + (b - a) * sx;
+    let bottom = c + (d - c) * sx;
+    top + (bottom - top) * sy
+}
+
+/// Tileable fractal noise (0..1), starting at (px, py) cells.
+fn pfbm(u: f32, v: f32, px: i32, py: i32, octaves: u32, seed: u32) -> f32 {
+    let (mut sum, mut amp, mut norm) = (0.0, 0.5, 0.0);
+    for o in 0..octaves {
+        sum += pnoise(u, v, px << o, py << o, seed + o * 101) * amp;
+        norm += amp;
+        amp *= 0.5;
+    }
+    sum / norm
+}
+
+/// Tileable cellular noise: distances to the nearest and second-nearest
+/// feature points (in cells) and the nearest cell's id.
+fn pworley(u: f32, v: f32, px: i32, py: i32, seed: u32) -> (f32, f32, u32) {
+    let (x, y) = (u * px as f32, v * py as f32);
+    let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+    let (mut f1, mut f2, mut id) = (9.0f32, 9.0f32, 0u32);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let (cx, cy) = (ix + dx, iy + dy);
+            let fx = cx as f32 + lattice(cx, cy, px, py, seed);
+            let fy = cy as f32 + lattice(cx, cy, px, py, seed + 7);
+            let d = ((fx - x).powi(2) + (fy - y).powi(2)).sqrt();
+            if d < f1 {
+                f2 = f1;
+                f1 = d;
+                id = (cx.rem_euclid(px) * 977 + cy.rem_euclid(py)) as u32 + seed;
+            } else if d < f2 {
+                f2 = d;
+            }
         }
     }
+    (f1, f2, id)
+}
+
+/// Fill an n x n sRGB texture from `f(u, v)` on all cores.
+fn paint(n: usize, f: impl Fn(f32, f32) -> Vec3 + Sync) -> Vec<u8> {
+    let mut px = vec![0u8; n * n * 4];
+    let threads = std::thread::available_parallelism().map_or(4, |t| t.get());
+    let rows = n.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (chunk, out) in px.chunks_mut(rows * n * 4).enumerate() {
+            let f = &f;
+            scope.spawn(move || {
+                for (i, p) in out.chunks_mut(4).enumerate() {
+                    let (x, y) = (i % n, chunk * rows + i / n);
+                    let c = f((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32);
+                    p.copy_from_slice(&[c.x, c.y, c.z, 1.0].map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
+                }
+            });
+        }
+    });
     px
+}
+
+fn mix3(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    a.lerp(b, t.clamp(0.0, 1.0))
+}
+
+/// Weathered rock: mottled grey-brown, a web of dark cracks, lichen.
+fn rock_texture() -> Vec<u8> {
+    paint(MAT_TEX, |u, v| {
+        let warp = (pfbm(u, v, 4, 4, 4, 1) - 0.5) * 0.06;
+        let (f1, f2, cell) = pworley(u + warp, v - warp, 7, 7, 2);
+        let crack = 1.0 - smooth(0.0, 0.05, f2 - f1);
+        let (g1, g2, _) = pworley(u - warp, v + warp, 19, 19, 3);
+        let fine_crack = 1.0 - smooth(0.0, 0.06, g2 - g1);
+        let big = pfbm(u, v, 3, 3, 5, 3);
+        let grain = pfbm(u, v, 48, 48, 3, 4);
+        let mut c = mix3(Vec3::new(0.36, 0.35, 0.33), Vec3::new(0.58, 0.55, 0.5), big * 1.3 - 0.15) * (0.82 + 0.36 * grain);
+        c = mix3(c, c * Vec3::new(1.1, 0.97, 0.82), pfbm(u, v, 2, 2, 3, 5) * 1.4 - 0.4);
+        // Facets: cells a little lighter or darker.
+        c *= 0.9 + 0.2 * hash(cell) - 0.05 * f1;
+        let lichen = smooth(0.6, 0.68, pfbm(u, v, 6, 6, 4, 6));
+        c = mix3(c, Vec3::new(0.6, 0.62, 0.47) * (0.85 + 0.3 * grain), lichen * 0.8);
+        let rust = smooth(0.7, 0.74, pfbm(u, v, 10, 10, 3, 7));
+        c = mix3(c, Vec3::new(0.72, 0.5, 0.26), rust * 0.6);
+        c * (1.0 - crack * 0.7) * (1.0 - fine_crack * 0.3)
+    })
+}
+
+/// Cut limestone, weathered: pores, rain streaks of grime, moss and lichen
+/// spots, a few fine cracks.
+fn stone_texture() -> Vec<u8> {
+    paint(MAT_TEX, |u, v| {
+        let big = pfbm(u, v, 4, 4, 5, 11);
+        let grain = pfbm(u, v, 64, 64, 2, 12);
+        let mut c = mix3(Vec3::new(0.6, 0.56, 0.49), Vec3::new(0.8, 0.76, 0.68), big * 1.3 - 0.15) * (0.9 + 0.2 * grain);
+        // Pores.
+        let pits = smooth(0.78, 0.88, pnoise(u, v, 160, 160, 13));
+        c *= 1.0 - pits * 0.45;
+        // Grime streaks running down (texture v = down the wall).
+        let streak = pfbm(u, v, 28, 2, 4, 14);
+        c *= 1.0 - smooth(0.5, 0.8, streak) * 0.3;
+        // Lichen and moss spots.
+        let (f1, _, id) = pworley(u, v, 9, 9, 15);
+        let r = 0.12 + hash(id) * 0.22;
+        if hash(id + 3) < 0.3 {
+            let spot = 1.0 - smooth(r * 0.7, r, f1 + (pfbm(u, v, 24, 24, 3, 16) - 0.5) * 0.2);
+            let col = if hash(id + 5) < 0.5 { Vec3::new(0.58, 0.6, 0.5) } else { Vec3::new(0.3, 0.34, 0.2) };
+            c = mix3(c, col * (0.85 + 0.3 * grain), spot * 0.85);
+        }
+        let (g1, g2, _) = pworley(u, v, 3, 3, 17);
+        c *= 1.0 - (1.0 - smooth(0.0, 0.025, g2 - g1)) * 0.45;
+        c
+    })
+}
+
+/// Pine bark: tall plates split by dark fissures, flaky on top.
+fn bark_texture() -> Vec<u8> {
+    paint(MAT_TEX, |u, v| {
+        let warp = (pfbm(u, v, 3, 6, 3, 21) - 0.5) * 0.08;
+        let (f1, f2, id) = pworley(u + warp, v, 7, 3, 22);
+        let fissure = 1.0 - smooth(0.0, 0.16, f2 - f1);
+        let flakes = pfbm(u, v, 24, 10, 4, 23);
+        let fibre = pnoise(u, v, 96, 12, 24);
+        let plate = Vec3::new(0.46, 0.33, 0.24).lerp(Vec3::new(0.56, 0.42, 0.3), hash(id)) * (0.78 + 0.35 * flakes) * (0.92 + 0.12 * fibre);
+        let lift = 1.0 - smooth(0.0, 0.5, f1) * 0.15;
+        mix3(plate * lift, Vec3::new(0.1, 0.075, 0.06), fissure)
+    })
+}
+
+/// Meadow floor: dark soil under a mat of tiny grass blades, dead stalks
+/// and pebbles.
+fn soil_texture() -> Vec<u8> {
+    let n = MAT_TEX;
+    let base = paint(n, |u, v| {
+        let big = pfbm(u, v, 4, 4, 4, 31);
+        let grain = pfbm(u, v, 80, 80, 2, 32);
+        let mut c = mix3(Vec3::new(0.26, 0.2, 0.14), Vec3::new(0.4, 0.33, 0.24), big) * (0.75 + 0.5 * grain);
+        // A low green undergrowth over most of the soil.
+        c = mix3(c, Vec3::new(0.2, 0.3, 0.1) * (0.7 + 0.6 * grain), smooth(0.3, 0.55, pfbm(u, v, 6, 6, 4, 35)) * 0.85);
+        let (f1, _, id) = pworley(u, v, 40, 40, 33);
+        if hash(id) < 0.35 {
+            let r = 0.18 + hash(id + 1) * 0.2;
+            let stone = 1.0 - smooth(r * 0.75, r, f1);
+            c = mix3(c, Vec3::new(0.5, 0.47, 0.42) * (0.8 + 0.4 * hash(id + 2)) * (1.1 - f1 / r * 0.4), stone);
+        }
+        c
+    });
+    let mut canvas = Canvas::new(n, Vec3::ZERO);
+    canvas.wrap = true;
+    for (i, p) in canvas.px.iter_mut().enumerate() {
+        *p = [base[i * 4] as f32 / 255.0, base[i * 4 + 1] as f32 / 255.0, base[i * 4 + 2] as f32 / 255.0, 1.0];
+    }
+    let nf = n as f32;
+    for b in 0..16000u32 {
+        let x = hash(b * 3 + 1) * nf;
+        let y = hash(b * 3 + 2) * nf;
+        // Thinner where the soil shows through in patches.
+        if pfbm(x / nf, y / nf, 5, 5, 3, 34) < 0.32 && hash(b + 77) < 0.6 {
+            continue;
+        }
+        let a = hash(b * 3 + 3) * std::f32::consts::TAU;
+        let len = 8.0 + hash(b + 9) * 22.0;
+        let dry = hash(b + 13) < 0.15;
+        let tone = hash(b + 17);
+        let (c0, c1) = if dry {
+            (Vec3::new(0.42, 0.36, 0.22), Vec3::new(0.66, 0.6, 0.4))
+        } else {
+            (Vec3::new(0.16, 0.25, 0.07).lerp(Vec3::new(0.22, 0.3, 0.09), tone), Vec3::new(0.36, 0.48, 0.15).lerp(Vec3::new(0.5, 0.55, 0.2), tone))
+        };
+        let from = Vec2::new(x, y);
+        canvas.stroke(from, from + Vec2::new(a.cos(), a.sin()) * len, 1.6 + hash(b + 21), 0.5, c0, c1);
+    }
+    canvas.bytes()
+}
+
+/// Beach sand: fine grains, wind ripples, scattered small stones.
+fn sand_texture() -> Vec<u8> {
+    paint(MAT_TEX, |u, v| {
+        let big = pfbm(u, v, 3, 3, 4, 41);
+        let grain = pnoise(u, v, 256, 256, 42) * 0.6 + pnoise(u, v, 512, 512, 43) * 0.4;
+        let wobble = pfbm(u, v, 3, 3, 3, 44);
+        let ripple = (std::f32::consts::TAU * (v * 14.0 + u * 2.0 + wobble * 1.6)).sin();
+        let mut c = mix3(Vec3::new(0.66, 0.59, 0.45), Vec3::new(0.78, 0.71, 0.56), big) * (0.88 + 0.24 * grain) * (1.0 + ripple * 0.05);
+        let (f1, _, id) = pworley(u, v, 48, 48, 45);
+        if hash(id) < 0.12 {
+            let r = 0.12 + hash(id + 1) * 0.15;
+            c = mix3(c, Vec3::new(0.42, 0.4, 0.37) * (0.8 + 0.5 * hash(id + 2)), 1.0 - smooth(r * 0.7, r, f1));
+        }
+        c
+    })
 }
 
 fn lantern() -> Mesh {
@@ -557,12 +775,27 @@ struct Scene {
 
 fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     let terrain = renderer.add_mesh(&terrain_mesh());
-    let grain = renderer.add_texture(&ground_texture(), 512, 512);
-    let mut ground_mat = Material::color(1.0, 1.0, 1.0).with_roughness(0.92).with_detail(Detail::Noise, 0.35, 1.6);
-    if let Some(t) = grain {
-        ground_mat = ground_mat.with_world_texture(t, 5.0);
-    }
+    // Ground layers, in order: sand, meadow soil, rock.
+    let sand_tex = renderer.add_texture(&sand_texture(), MAT_TEX as u32, MAT_TEX as u32);
+    renderer.add_texture(&soil_texture(), MAT_TEX as u32, MAT_TEX as u32);
+    let rock_tex = renderer.add_texture(&rock_texture(), MAT_TEX as u32, MAT_TEX as u32);
+    let stone_tex = renderer.add_texture(&stone_texture(), MAT_TEX as u32, MAT_TEX as u32);
+    let bark_tex = renderer.add_texture(&bark_texture(), MAT_TEX as u32, MAT_TEX as u32);
+    let ground_mat = match sand_tex {
+        Some(t) => Material::layered(t, 3.0).with_texture_bump(0.012),
+        None => Material::color(0.4, 0.5, 0.3),
+    };
     world.spawn((Transform::default(), MeshRenderer::new(terrain, ground_mat)));
+    // Textured, bumpy stone for the ruins and rock for boulders (mesh space).
+    let textured = |tex: Option<TextureHandle>, tile: f32, bump: f32, rough: f32| {
+        let m = Material::color(1.0, 1.0, 1.0).with_roughness(rough);
+        match tex {
+            Some(t) => m.with_triplanar_texture(t, tile).with_texture_bump(bump),
+            None => m,
+        }
+    };
+    let stone_mat = textured(stone_tex, 1.6, 0.012, 0.85);
+    let rock_mat = textured(rock_tex, 2.2, 0.02, 0.9);
 
     let plane = renderer.add_mesh(&Mesh::plane(1.0));
     let water = world.spawn((
@@ -575,25 +808,25 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     let ground = |x: f32, z: f32| Vec3::new(x, height(x, z) - 0.15, z);
     let arch_mesh = renderer.add_mesh(&arch());
     let at = ruin_center + Vec3::new(0.0, 0.0, -5.0);
-    world.spawn((Transform::from_translation(ground(at.x, at.z)).with_rotation(Quat::from_rotation_y(0.35)), MeshRenderer::new(arch_mesh, Material::color(1.0, 1.0, 1.0).with_roughness(0.85).with_detail(Detail::Noise, 0.5, 3.0))));
+    world.spawn((Transform::from_translation(ground(at.x, at.z)).with_rotation(Quat::from_rotation_y(0.35)), MeshRenderer::new(arch_mesh, stone_mat)));
     let columns: Vec<MeshHandle> = (0..4).map(|i| renderer.add_mesh(&column(2.5 + i as f32 * 1.3, i))).collect();
     for k in 0..9 {
         let a = k as f32 / 9.0 * std::f32::consts::TAU + 0.2;
         let p = ruin_center + Vec3::new(a.cos() * 7.5, 0.0, a.sin() * 7.5);
         let mesh = columns[(k * 7 + 3) % columns.len()];
-        world.spawn((Transform::from_translation(ground(p.x, p.z)).with_rotation(Quat::from_rotation_y(hash(k as u32) * 6.0)), MeshRenderer::new(mesh, Material::color(1.0, 1.0, 1.0).with_roughness(0.85).with_detail(Detail::Noise, 0.45, 3.0))));
+        world.spawn((Transform::from_translation(ground(p.x, p.z)).with_rotation(Quat::from_rotation_y(hash(k as u32) * 6.0)), MeshRenderer::new(mesh, stone_mat)));
     }
     // A fallen drum lying in the grass.
     let drum = renderer.add_mesh(&Mesh::cylinder(24));
     let p = ruin_center + Vec3::new(3.0, 0.0, 3.5);
-    world.spawn((Transform::from_translation(ground(p.x, p.z) + Vec3::Y * 0.55).with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(0.4)).with_scale(Vec3::new(0.9, 1.6, 0.9)), MeshRenderer::new(drum, Material::color(0.62, 0.58, 0.52).with_roughness(0.85).with_detail(Detail::Noise, 0.5, 3.0))));
+    world.spawn((Transform::from_translation(ground(p.x, p.z) + Vec3::Y * 0.55).with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(0.4)).with_scale(Vec3::new(0.9, 1.6, 0.9)), MeshRenderer::new(drum, stone_mat)));
 
     // The material gallery: roughness left to right, three materials.
     let sphere = renderer.add_mesh(&Mesh::sphere(48, 32));
     let plinth = renderer.add_mesh(&Mesh::beveled_box(Vec3::new(11.0, 1.2, 5.0), 0.08));
     let gallery = gallery_spot();
     let gy = gallery.y;
-    world.spawn((Transform::from_translation(Vec3::new(gallery.x, gy + 0.2, gallery.z)), MeshRenderer::new(plinth, Material::color(0.85, 0.83, 0.8).with_roughness(0.6).with_detail(Detail::Noise, 0.3, 2.0))));
+    world.spawn((Transform::from_translation(Vec3::new(gallery.x, gy + 0.2, gallery.z)), MeshRenderer::new(plinth, stone_mat.with_roughness(0.6))));
     let rows = [Material::color(0.8, 0.1, 0.08), Material::color(1.0, 0.78, 0.34).with_metallic(1.0), Material::color(0.9, 0.9, 0.92).with_metallic(1.0)];
     for (r, mat) in rows.iter().enumerate() {
         for i in 0..6 {
@@ -646,7 +879,7 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
         })
         .collect();
     let boulders: Vec<MeshHandle> = (0..3).map(|i| renderer.add_mesh(&boulder(i))).collect();
-    let bark = Material::color(1.0, 1.0, 1.0).with_roughness(0.9).with_detail(Detail::Wood, 0.6, 6.0);
+    let bark = textured(bark_tex, 1.1, 0.035, 0.92);
     let mut placed = 0;
     for i in 0..4000u32 {
         if placed > 420 {
@@ -687,7 +920,7 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
             world.spawn((t, MeshRenderer::new(crown, foliage(leaves, 0.8, 0.05))));
         } else {
             let b = boulders[(i % 3) as usize];
-            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.3, z)).with_rotation(rot).with_uniform_scale(s * 1.3), MeshRenderer::new(b, Material::color(1.0, 1.0, 1.0).with_roughness(0.9).with_detail(Detail::Noise, 0.6, 2.5))));
+            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.3, z)).with_rotation(rot).with_uniform_scale(s * 1.3), MeshRenderer::new(b, rock_mat)));
         }
     }
 
@@ -1004,7 +1237,7 @@ fn draw_panel(ui: &mut Ui, d: &Demo) {
 }
 
 fn config() -> RendererConfig {
-    RendererConfig { shadow_cascades: 4, shadow_map_size: 2048, texture_size: 512, ..Default::default() }
+    RendererConfig { shadow_cascades: 4, shadow_map_size: 2048, texture_size: 1024, max_textures: 16, ..Default::default() }
 }
 
 fn screenshot(args: &[String]) -> anyhow::Result<()> {

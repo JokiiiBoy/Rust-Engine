@@ -80,6 +80,10 @@ struct VertexOut {
     @location(7) local_normal: vec3<f32>,
     @location(8) detail: vec4<f32>,
     @location(9) wind: vec4<f32>,
+    // Mesh-to-world normal matrix, for bumpy triplanar textures.
+    @location(10) nm0: vec3<f32>,
+    @location(11) nm1: vec3<f32>,
+    @location(12) nm2: vec3<f32>,
 };
 
 // Wind: plants lean with the breeze and sway, more toward their tips (by
@@ -120,6 +124,9 @@ fn vs_main(v: VertexIn, i: InstanceIn) -> VertexOut {
     out.local_normal = v.normal;
     out.detail = i.detail;
     out.wind = i.wind;
+    out.nm0 = i.n0;
+    out.nm1 = i.n1;
+    out.nm2 = i.n2;
     return out;
 }
 
@@ -717,6 +724,120 @@ fn fs_aura(in: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color.rgb * a * 1.6, 0.0);
 }
 
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// A texture projected three ways (triplanar) with blend weights `w`, and
+// the gradient of its brightness, used as a height map: the change in
+// height per unit along each axis. `gx`/`gy` are the screen derivatives of
+// `p`. The gradient is measured over at least a pixel, so relief fades out
+// smoothly with distance instead of sparkling.
+struct TriSample {
+    color: vec4<f32>,
+    grad: vec3<f32>,
+};
+
+fn tri_sample(layer: i32, p: vec3<f32>, w: vec3<f32>, inv_tile: f32, gx: vec3<f32>, gy: vec3<f32>, with_grad: bool) -> TriSample {
+    let size = f32(textureDimensions(textures).x);
+    let e = max(1.5 / size, max(length(gx), length(gy)) * inv_tile);
+    let k = inv_tile / e;
+    var out: TriSample;
+    out.color = vec4<f32>(0.0);
+    out.grad = vec3<f32>(0.0);
+    if w.x > 0.01 {
+        let uv = p.zy * inv_tile;
+        let dx = gx.zy * inv_tile;
+        let dy = gy.zy * inv_tile;
+        let c = textureSampleGrad(textures, texture_sampler, uv, layer, dx, dy);
+        out.color += c * w.x;
+        if with_grad {
+            let h = luma(c.rgb);
+            let hu = luma(textureSampleGrad(textures, texture_sampler, uv + vec2<f32>(e, 0.0), layer, dx, dy).rgb) - h;
+            let hv = luma(textureSampleGrad(textures, texture_sampler, uv + vec2<f32>(0.0, e), layer, dx, dy).rgb) - h;
+            out.grad += vec3<f32>(0.0, hv, hu) * (w.x * k);
+        }
+    }
+    if w.y > 0.01 {
+        let uv = p.xz * inv_tile;
+        let dx = gx.xz * inv_tile;
+        let dy = gy.xz * inv_tile;
+        let c = textureSampleGrad(textures, texture_sampler, uv, layer, dx, dy);
+        out.color += c * w.y;
+        if with_grad {
+            let h = luma(c.rgb);
+            let hu = luma(textureSampleGrad(textures, texture_sampler, uv + vec2<f32>(e, 0.0), layer, dx, dy).rgb) - h;
+            let hv = luma(textureSampleGrad(textures, texture_sampler, uv + vec2<f32>(0.0, e), layer, dx, dy).rgb) - h;
+            out.grad += vec3<f32>(hu, 0.0, hv) * (w.y * k);
+        }
+    }
+    if w.z > 0.01 {
+        let uv = p.xy * inv_tile;
+        let dx = gx.xy * inv_tile;
+        let dy = gy.xy * inv_tile;
+        let c = textureSampleGrad(textures, texture_sampler, uv, layer, dx, dy);
+        out.color += c * w.z;
+        if with_grad {
+            let h = luma(c.rgb);
+            let hu = luma(textureSampleGrad(textures, texture_sampler, uv + vec2<f32>(e, 0.0), layer, dx, dy).rgb) - h;
+            let hv = luma(textureSampleGrad(textures, texture_sampler, uv + vec2<f32>(0.0, e), layer, dx, dy).rgb) - h;
+            out.grad += vec3<f32>(hu, hv, 0.0) * (w.z * k);
+        }
+    }
+    return out;
+}
+
+fn tri_weights(n: vec3<f32>) -> vec3<f32> {
+    var w = pow(abs(n), vec3<f32>(4.0));
+    w = w / max(w.x + w.y + w.z, 1e-4);
+    // Drop tiny weights (saves samples) and renormalize.
+    w = max(w - vec3<f32>(0.02), vec3<f32>(0.0));
+    return w / max(w.x + w.y + w.z, 1e-4);
+}
+
+// Layered terrain: three textures (layer, layer + 1, layer + 2) projected in
+// world space, chosen by `a` (vertex alpha: 0, 0.5, 1). Where they meet,
+// the brighter (higher) parts of each texture win, so rock pokes up through
+// soil instead of fading into it.
+fn terrain_layers(layer: i32, p: vec3<f32>, n: vec3<f32>, a: f32, inv_tile: f32, gx: vec3<f32>, gy: vec3<f32>, with_grad: bool) -> TriSample {
+    let w = tri_weights(n);
+    let w0 = max(1.0 - a * 2.0, 0.0);
+    let w1 = 1.0 - abs(a * 2.0 - 1.0);
+    let w2 = max(a * 2.0 - 1.0, 0.0);
+    var s0: TriSample;
+    var s1: TriSample;
+    var s2: TriSample;
+    var h0 = -10.0;
+    var h1 = -10.0;
+    var h2 = -10.0;
+    if w0 > 0.001 {
+        s0 = tri_sample(layer, p, w, inv_tile, gx, gy, with_grad);
+        h0 = w0 + luma(s0.color.rgb) * 0.6;
+    }
+    if w1 > 0.001 {
+        s1 = tri_sample(layer + 1, p, w, inv_tile, gx, gy, with_grad);
+        h1 = w1 + luma(s1.color.rgb) * 0.6;
+    }
+    if w2 > 0.001 {
+        s2 = tri_sample(layer + 2, p, w, inv_tile, gx, gy, with_grad);
+        h2 = w2 + luma(s2.color.rgb) * 0.6;
+    }
+    let best = max(h0, max(h1, h2)) - 0.18;
+    let b0 = max(h0 - best, 0.0);
+    let b1 = max(h1 - best, 0.0);
+    let b2 = max(h2 - best, 0.0);
+    let total = max(b0 + b1 + b2, 1e-4);
+    var out: TriSample;
+    out.color = (s0.color * b0 + s1.color * b1 + s2.color * b2) / total;
+    out.grad = (s0.grad * b0 + s1.grad * b1 + s2.grad * b2) / total;
+    return out;
+}
+
+// Tilt a normal by a height gradient (relief depth already applied).
+fn bump_normal(n: vec3<f32>, grad: vec3<f32>) -> vec3<f32> {
+    return normalize(n - (grad - n * dot(grad, n)));
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Derivatives must be taken in uniform control flow, so do this first.
@@ -757,16 +878,29 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var texel = textureSample(textures, texture_sampler, tex_uv, i32(in.extra.z + 0.5));
     let tex_size = f32(textureDimensions(textures).x);
     let uv_lod = max(log2(max(length(dpdx(tex_uv)), length(dpdy(tex_uv))) * tex_size), 0.0);
+    // A normal tilted by a bumpy texture (set below), in world space.
+    var bumped_n = vec3<f32>(0.0);
     if in.detail.w > 0.5 {
-        // Triplanar in mesh space (sculpted meshes have no UVs).
+        // Triplanar in mesh space (sculpted meshes have no UVs); detail.w - 1
+        // is the relief depth in mesh units (0 = flat).
         let layer = i32(in.extra.z + 0.5);
         let ts = 1.0 / max(abs(scale), 1e-3);
-        var w = pow(abs(normalize(in.local_normal)), vec3<f32>(4.0));
-        w = w / max(w.x + w.y + w.z, 1e-4);
-        let tx = textureSampleGrad(textures, texture_sampler, in.local_pos.zy * ts, layer, lpx.zy * ts, lpy.zy * ts);
-        let ty = textureSampleGrad(textures, texture_sampler, in.local_pos.xz * ts, layer, lpx.xz * ts, lpy.xz * ts);
-        let tz = textureSampleGrad(textures, texture_sampler, in.local_pos.xy * ts, layer, lpx.xy * ts, lpy.xy * ts);
-        texel = tx * w.x + ty * w.y + tz * w.z;
+        let ln = normalize(in.local_normal);
+        let depth = in.detail.w - 1.0;
+        let t = tri_sample(layer, in.local_pos, tri_weights(ln), ts, lpx, lpy, depth > 0.0);
+        texel = t.color;
+        if depth > 0.0 {
+            let nm = mat3x3<f32>(in.nm0, in.nm1, in.nm2);
+            bumped_n = normalize(nm * bump_normal(ln, t.grad * depth));
+        }
+    } else if kind > 7.5 && kind < 8.5 {
+        // Layered terrain in world space; detail.y is the relief depth in meters.
+        let ts = 1.0 / max(abs(scale), 1e-3);
+        let t = terrain_layers(i32(in.extra.z + 0.5), in.world_pos, normalize(in.normal), in.color.a, ts, dpx, dpy, in.detail.y > 0.0);
+        texel = vec4<f32>(t.color.rgb, 1.0);
+        if in.detail.y > 0.0 {
+            bumped_n = bump_normal(normalize(in.normal), t.grad * in.detail.y);
+        }
     }
     // Alpha cutout. Mip maps average the alpha away with distance, so the
     // threshold drops as the texture shrinks, keeping distant leaves full.
@@ -781,14 +915,17 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(atmosphere(albedo, in.world_pos), 1.0);
     }
     var n = normalize(in.normal);
-    if kind > 6.5 {
+    if dot(bumped_n, bumped_n) > 0.5 {
+        n = bumped_n;
+    }
+    if kind > 6.5 && kind < 7.5 {
         let w = shade_water(in.world_pos, albedo, in.detail.y, in.detail.z, footprint);
         // With screen-space reflections on, alpha tells the post pass how
         // reflective this pixel is (1 - reflectivity; everything else is 1).
         let a = select(1.0, 1.0 - clamp(w.a, 0.02, 0.98), lights.counts.w > 0u);
         return vec4<f32>(atmosphere(w.rgb, in.world_pos), a);
     }
-    if kind > 0.5 && in.detail.y > 0.0 {
+    if kind > 0.5 && kind < 7.5 && in.detail.y > 0.0 {
         let r1 = cross(dpy, n);
         let r2 = cross(n, dpx);
         let det = dot(dpx, r1);
