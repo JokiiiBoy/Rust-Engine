@@ -194,6 +194,41 @@ struct GpuMesh {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
+    /// Bounding sphere in mesh space (center, radius), for culling.
+    bounds: (Vec3, f32),
+}
+
+/// Six (or fewer) planes, normals pointing inward, for sphere culling.
+struct Frustum {
+    planes: [glam::Vec4; 6],
+    count: usize,
+}
+
+impl Frustum {
+    /// Planes of a wgpu clip-space volume (depth 0..1). Without `near`, the
+    /// volume is open toward the camera (shadow casters between the sun and
+    /// the cascade still count).
+    fn new(m: Mat4, near: bool) -> Self {
+        let (r0, r1, r2, r3) = (m.row(0), m.row(1), m.row(2), m.row(3));
+        let mut planes = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 - r2, r2];
+        for p in &mut planes {
+            *p /= p.truncate().length().max(1e-12);
+        }
+        Self { planes, count: if near { 6 } else { 5 } }
+    }
+
+    fn contains(&self, center: Vec3, radius: f32) -> bool {
+        self.planes[..self.count].iter().all(|p| p.truncate().dot(center) + p.w >= -radius)
+    }
+}
+
+/// One instance before culling: where it is and how far it may be seen.
+struct Candidate {
+    key: BatchKey,
+    raw: InstanceRaw,
+    center: Vec3,
+    radius: f32,
+    cull_distance: f32,
 }
 
 #[repr(C)]
@@ -254,6 +289,8 @@ pub struct RenderStats {
     pub instances: u32,
     pub triangles: u64,
     pub point_lights: u32,
+    /// Instances drawn into the shadow maps, summed over the cascades.
+    pub shadow_instances: u32,
 }
 
 /// Owns the GPU device, pipelines and uploaded meshes, and draws an ECS world.
@@ -283,7 +320,7 @@ pub struct Renderer {
 
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
-    scratch: Vec<(BatchKey, InstanceRaw)>,
+    scratch: Vec<Candidate>,
 
     ui_pipeline: wgpu::RenderPipeline,
     ui_bind_group: wgpu::BindGroup,
@@ -1109,7 +1146,15 @@ impl Renderer {
             contents: bytemuck::cast_slice(&mesh.indices),
             usage: wgpu::BufferUsages::INDEX,
         });
-        self.meshes.push(GpuMesh { vertices, indices, index_count: mesh.indices.len() as u32 });
+        let bounds = if mesh.vertices.is_empty() {
+            (Vec3::ZERO, 0.0)
+        } else {
+            let (lo, hi) = mesh.bounds();
+            let center = (lo + hi) * 0.5;
+            let radius = mesh.vertices.iter().map(|v| Vec3::from(v.position).distance(center)).fold(0.0, f32::max);
+            (center, radius)
+        };
+        self.meshes.push(GpuMesh { vertices, indices, index_count: mesh.indices.len() as u32, bounds });
         MeshHandle(self.meshes.len() as u32 - 1)
     }
 
@@ -1314,10 +1359,18 @@ impl Renderer {
             }
             let m = &r.material;
             let cutout = if m.texture.is_some() { m.cutout.clamp(0.0, 1.0) } else { 0.0 };
-            self.scratch.push((
-                (r.aura, !r.cast_shadows || r.aura, cutout > 0.0, r.mesh),
-                InstanceRaw {
-                    model: t.matrix().to_cols_array_2d(),
+            let model = t.matrix();
+            let (local_center, local_radius) = self.meshes[r.mesh.0 as usize].bounds;
+            let scale = model.x_axis.truncate().length().max(model.y_axis.truncate().length()).max(model.z_axis.truncate().length());
+            // A little slack for wind sway.
+            let radius = local_radius * scale * (1.0 + m.wind.clamp(0.0, 1.0) * 0.3) + 0.05;
+            self.scratch.push(Candidate {
+                key: (r.aura, !r.cast_shadows || r.aura, cutout > 0.0, r.mesh),
+                center: model.transform_point3(local_center),
+                radius,
+                cull_distance: r.cull_distance,
+                raw: InstanceRaw {
+                    model: model.to_cols_array_2d(),
                     normal: t.normal_matrix().to_cols_array_2d(),
                     color: m.base_color.into(),
                     material: [m.roughness, m.metallic, m.emissive, m.unlit as u32 as f32],
@@ -1336,28 +1389,11 @@ impl Renderer {
                         m.detail_scale.max(1e-3),
                         (m.texture_mapping == TextureMapping::Triplanar && m.texture.is_some()) as u32 as f32,
                     ],
-                    wind: [m.wind.max(0.0), cutout, m.translucency.max(0.0), 0.0],
+                    wind: [m.wind.max(0.0), cutout, m.translucency.max(0.0), r.cull_distance.max(0.0)],
                 },
-            ));
+            });
         }
-        self.scratch.sort_unstable_by_key(|(key, _)| *key);
-
-        if self.scratch.len() > self.instance_capacity {
-            self.instance_capacity = self.scratch.len().next_power_of_two();
-            self.instance_buffer = Self::create_instance_buffer(&self.device, self.instance_capacity);
-        }
-        let raw: Vec<InstanceRaw> = self.scratch.iter().map(|(_, i)| *i).collect();
-        if !raw.is_empty() {
-            self.queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&raw));
-        }
-        // Batches of (aura, no_shadow, cutout, mesh); shadow casters sort first, auras last.
-        let mut batches: Vec<(BatchKey, std::ops::Range<u32>)> = Vec::new();
-        for (i, (key, _)) in self.scratch.iter().enumerate() {
-            match batches.last_mut() {
-                Some((k, range)) if k == key => range.end = i as u32 + 1,
-                _ => batches.push((*key, i as u32..i as u32 + 1)),
-            }
-        }
+        self.scratch.sort_unstable_by_key(|c| c.key);
 
         // UI vertices
         let ui_count = ui.map_or(0, |u| u.vertices.len());
@@ -1416,6 +1452,43 @@ impl Renderer {
             cascade_data[at + 64..at + 68].copy_from_slice(&self.start.elapsed().as_secs_f32().to_ne_bytes());
         }
         self.queue.write_buffer(&self.cascade_buffer, 0, &cascade_data);
+
+        // ---- culling: one list of instances per pass (the camera, then each
+        // shadow cascade), each in batch order, packed into one buffer ----
+        let mut raw: Vec<InstanceRaw> = Vec::with_capacity(self.scratch.len());
+        let mut pass_batches: Vec<Vec<(BatchKey, std::ops::Range<u32>)>> = Vec::with_capacity(1 + cascade_count);
+        let eye = camera.position;
+        let view_frustum = Frustum::new(view_proj, true);
+        let cull = |raw: &mut Vec<InstanceRaw>, keep: &dyn Fn(&Candidate) -> bool| {
+            let mut batches: Vec<(BatchKey, std::ops::Range<u32>)> = Vec::new();
+            for c in self.scratch.iter().filter(|c| keep(c)) {
+                let i = raw.len() as u32;
+                raw.push(c.raw);
+                match batches.last_mut() {
+                    Some((k, range)) if *k == c.key => range.end = i + 1,
+                    _ => batches.push((c.key, i..i + 1)),
+                }
+            }
+            batches
+        };
+        let in_range = |c: &Candidate| c.cull_distance <= 0.0 || c.center.distance_squared(eye) < (c.cull_distance + c.radius).powi(2);
+        pass_batches.push(cull(&mut raw, &|c| in_range(c) && view_frustum.contains(c.center, c.radius)));
+        if lighting.shadows {
+            for (i, m) in cascades.iter().enumerate().take(cascade_count) {
+                let frustum = Frustum::new(Mat4::from_cols_array_2d(m), false);
+                // Casters smaller than about a texel can't show in this cascade.
+                let min_radius = extents[i] * 2.0 / self.config.shadow_map_size as f32;
+                pass_batches.push(cull(&mut raw, &|c| !c.key.1 && c.radius > min_radius && in_range(c) && frustum.contains(c.center, c.radius)));
+            }
+        }
+        if raw.len() > self.instance_capacity {
+            self.instance_capacity = raw.len().next_power_of_two();
+            self.instance_buffer = Self::create_instance_buffer(&self.device, self.instance_capacity);
+        }
+        if !raw.is_empty() {
+            self.queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&raw));
+        }
+        let batches = &pass_batches[0];
         let lights = LightsUniform {
             cascades,
             cascade_extent: extents,
@@ -1464,14 +1537,11 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if lighting.shadows && i < cascade_count {
+            if let Some(batches) = pass_batches.get(i + 1) {
                 pass.set_bind_group(0, &self.shadow_bind_group, &[(i as u64 * CASCADE_STRIDE) as u32]);
                 pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
                 let mut current = None;
-                for ((_, no_shadow, cutout, mesh), range) in &batches {
-                    if *no_shadow {
-                        continue;
-                    }
+                for ((_, _, cutout, mesh), range) in batches {
                     if current != Some(*cutout) {
                         pass.set_pipeline(if *cutout { &self.shadow_cutout_pipeline } else { &self.shadow_pipeline });
                         current = Some(*cutout);
@@ -1563,7 +1633,7 @@ impl Renderer {
         } else {
             self.post_targets = None;
         }
-        let mut stats = RenderStats { point_lights: count as u32, instances: raw.len() as u32, ..Default::default() };
+        let mut stats = RenderStats { point_lights: count as u32, instances: batches.iter().map(|(_, r)| r.len() as u32).sum(), shadow_instances: pass_batches[1..].iter().flatten().map(|(_, r)| r.len() as u32).sum(), ..Default::default() };
         {
             let (scene_target, msaa_view, depth_view) = match &self.post_targets {
                 Some(t) if post => (&t.color_view, t.msaa_view.as_ref(), &t.depth_view),
@@ -1598,7 +1668,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.main_bind_group, &[]);
             pass.set_pipeline(&self.main_pipeline);
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            for ((aura, _, _, mesh), range) in &batches {
+            for ((aura, _, _, mesh), range) in batches {
                 if *aura {
                     continue;
                 }
@@ -1617,7 +1687,7 @@ impl Renderer {
             // Auras over everything.
             if batches.iter().any(|((aura, _, _, _), _)| *aura) {
                 pass.set_pipeline(&self.aura_pipeline);
-                for ((aura, _, _, mesh), range) in &batches {
+                for ((aura, _, _, mesh), range) in batches {
                     if !*aura {
                         continue;
                     }

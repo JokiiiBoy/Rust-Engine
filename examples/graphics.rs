@@ -86,6 +86,9 @@ fn terrain_mesh() -> Mesh {
         c = c.lerp(srgb(0.36, 0.3, 0.22), smooth(0.14, 0.26, steep) * 0.7);
         c = c.lerp(rock, smooth(0.22, 0.4, steep));
         c = c.lerp(snow, smooth(27.0, 32.0, y + var * 3.0) * (1.0 - smooth(0.45, 0.6, steep)));
+        // Wet ground along the waterline: darker and a little cooler.
+        let wet = 1.0 - smooth(0.05, 0.4, y - WATER_LEVEL);
+        c = (c * (1.0 - 0.42 * wet) * Vec4::new(1.0, 1.0, 1.06, 1.0)).with_w(1.0).lerp(c, 1.0 - wet);
         v.color = c.into();
     }
     m
@@ -710,7 +713,7 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
         let near_gallery = Vec2::new(x - gallery.x, z - gallery.z).length() < 7.0;
         if (WATER_LEVEL - 0.25..WATER_LEVEL + 0.45).contains(&y) && slope < 0.9 && n_reeds < 900 && hash(i + 5) < 0.5 {
             n_reeds += 1;
-            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.05, z)).with_rotation(rot).with_uniform_scale(scale), MeshRenderer::new(reeds[(i % 2) as usize], plant.with_wind(0.5)).without_shadows()));
+            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.05, z)).with_rotation(rot).with_uniform_scale(scale), MeshRenderer::new(reeds[(i % 2) as usize], plant.with_wind(0.5)).without_shadows().with_cull_distance(90.0)));
         } else if (WATER_LEVEL + 0.6..18.0).contains(&y) && !near_gallery && n_grass < 42000 {
             // Denser near the lake and ruins, where the camera usually is;
             // thinning out (not stopping) on steeper ground and up high.
@@ -722,14 +725,14 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
             n_grass += 1;
             let t = Transform::from_translation(Vec3::new(x, y - 0.04, z)).with_rotation(rot).with_uniform_scale(scale);
             if hash(i + 19) < 0.05 {
-                world.spawn((t, MeshRenderer::new(flowers[(i % 4) as usize], plant.with_wind(1.2)).without_shadows()));
+                world.spawn((t, MeshRenderer::new(flowers[(i % 4) as usize], plant.with_wind(1.2)).without_shadows().with_cull_distance(45.0)));
             } else {
                 // Tint toward the meadow underneath (the texture is already green).
                 let ground = meadow_color(x, z) / srgb(0.27, 0.4, 0.14);
                 let tint = (Vec4::ONE.lerp(ground, 0.8) * 0.72).with_w(1.0);
                 let mut m = grass_mat;
                 m.base_color = tint;
-                world.spawn((t, MeshRenderer::new(tufts[(i % 4) as usize], m).without_shadows()));
+                world.spawn((t, MeshRenderer::new(tufts[(i % 4) as usize], m).without_shadows().with_cull_distance(75.0)));
             }
         }
     }
@@ -1050,7 +1053,7 @@ fn screenshot(args: &[String]) -> anyhow::Result<()> {
     let start = std::time::Instant::now();
     let image = renderer.render_to_image(&world, &camera, &lighting);
     let s = renderer.stats();
-    println!("{} instances, {} draw calls, {} triangles in {:?}", s.instances, s.draw_calls, s.triangles, start.elapsed());
+    println!("{} instances ({} in shadows), {} draw calls, {} triangles in {:?}", s.instances, s.shadow_instances, s.draw_calls, s.triangles, start.elapsed());
     image.save(&out)?;
     println!("saved {out}");
     Ok(())

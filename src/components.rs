@@ -222,17 +222,27 @@ pub struct MeshRenderer {
     /// else, ignoring depth, in the material's base color (alpha = strength),
     /// bright at the silhouette edges. Auras cast no shadows.
     pub aura: bool,
+    /// Don't draw beyond this distance from the camera (0 = always draw).
+    /// Over the last 30% of the distance the mesh sinks into the ground
+    /// (shrinks toward its origin's height), so small plants vanish
+    /// smoothly instead of popping.
+    pub cull_distance: f32,
 }
 
 impl MeshRenderer {
     pub fn new(mesh: MeshHandle, material: Material) -> Self {
-        Self { mesh, material, visible: true, cast_shadows: true, aura: false }
+        Self { mesh, material, visible: true, cast_shadows: true, aura: false, cull_distance: 0.0 }
+    }
+    /// Stop drawing beyond `meters` from the camera, fading out by sinking.
+    pub fn with_cull_distance(mut self, meters: f32) -> Self {
+        self.cull_distance = meters.max(0.0);
+        self
     }
     /// An aura seen through walls in this (sRGB) color; `strength` 0..1.
     pub fn aura(mesh: MeshHandle, r: f32, g: f32, b: f32, strength: f32) -> Self {
         let mut material = Material::color(r, g, b);
         material.base_color.w = strength;
-        Self { mesh, material, visible: true, cast_shadows: false, aura: true }
+        Self { mesh, material, visible: true, cast_shadows: false, aura: true, cull_distance: 0.0 }
     }
     pub fn without_shadows(mut self) -> Self {
         self.cast_shadows = false;

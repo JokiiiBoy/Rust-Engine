@@ -65,7 +65,7 @@ struct InstanceIn {
     @location(11) material: vec4<f32>, // roughness, metallic, emissive, unlit
     @location(12) extra: vec4<f32>,    // grid strength, grid cell size
     @location(14) detail: vec4<f32>,   // x = pattern, y = strength, z = scale, w = triplanar texture
-    @location(15) wind: vec4<f32>,     // x = sway strength (0 = still), y = alpha cutout, z = translucency
+    @location(15) wind: vec4<f32>,     // x = sway strength (0 = still), y = alpha cutout, z = translucency, w = cull distance
 };
 
 struct VertexOut {
@@ -100,8 +100,14 @@ fn wind_offset(strength: f32, height: f32, base: vec3<f32>, t: f32) -> vec3<f32>
 fn vs_main(v: VertexIn, i: InstanceIn) -> VertexOut {
     let model = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
     let normal_matrix = mat3x3<f32>(i.n0, i.n1, i.n2);
-    var world = model * vec4<f32>(v.position, 1.0);
-    world = vec4<f32>(world.xyz + wind_offset(i.wind.x, v.position.y, i.m3.xyz, lights.sky.z), 1.0);
+    // Near its cull distance (wind.w) the mesh sinks into the ground.
+    var local = v.position;
+    if i.wind.w > 0.0 {
+        let d = distance(camera.position.xyz, i.m3.xyz);
+        local.y *= 1.0 - smoothstep(i.wind.w * 0.7, i.wind.w, d);
+    }
+    var world = model * vec4<f32>(local, 1.0);
+    world = vec4<f32>(world.xyz + wind_offset(i.wind.x, local.y, i.m3.xyz, lights.sky.z), 1.0);
     var out: VertexOut;
     out.clip = camera.view_proj * world;
     out.world_pos = world.xyz;
@@ -513,9 +519,34 @@ fn add_clouds(dir: vec3<f32>, sky: vec3<f32>, octaves: i32, opacity: f32) -> vec
     return mix(sky, lit * lights.sky_params.z, d * horizon * 0.96 * opacity);
 }
 
+// Sunlight let through the cloud deck at a world position (1 = clear):
+// the deck seen from there toward the sun, drifting with the clouds. World
+// distances are scaled up a little so shadows sweep across a small map.
+fn cloud_shadow(world_pos: vec3<f32>) -> f32 {
+    let cover = lights.sky_params.w;
+    if cover <= 0.0 || lights.sky_sun.w < 0.5 {
+        return 1.0;
+    }
+    let sun = normalize(lights.sky_sun.xyz);
+    if sun.y <= 0.02 {
+        return 1.0;
+    }
+    let t = lights.sky.z;
+    let p = world_pos.xz * 0.007 + sun.xz / (sun.y + 0.06) * 1.2 + vec2<f32>(t * 0.004, t * 0.0015);
+    let base = cloud_density(p * 0.9, 3);
+    let d = smoothstep(1.0 - cover - 0.05, 1.0 - cover + 0.35, base);
+    return 1.0 - 0.78 * d;
+}
+
 // Physical sky radiance in a direction (HDR, before tonemapping).
 fn physical_sky(dir: vec3<f32>, steps: i32) -> vec3<f32> {
     var c = scatter_sky(dir, steps) * lights.sky_params.z;
+    // With the sun high, the long path near the horizon comes out a pale,
+    // milky white (the few samples along it would tint it yellow).
+    let high_sun = smoothstep(0.15, 0.45, normalize(lights.sky_sun.xyz).y);
+    let band = 1.0 - smoothstep(0.0, 0.12, abs(dir.y));
+    let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    c = mix(c, lum * vec3<f32>(0.93, 1.0, 1.1), band * high_sun * 0.85);
     // Below the horizon: fade into a dim ground haze.
     let ground = lights.ambient_ground.rgb * 0.25 * (0.2 + c.g);
     c = mix(c, ground + c * 0.35, smoothstep(0.0, -0.08, dir.y));
@@ -664,7 +695,7 @@ fn shade_water(p: vec3<f32>, deep: vec3<f32>, strength: f32, scale: f32, footpri
     r.y = abs(r.y);
     let reflection = sky_env(r);
     let l = normalize(-lights.sun_direction.xyz);
-    let shadow = sun_shadow(p, vec3<f32>(0.0, 1.0, 0.0), l);
+    let shadow = sun_shadow(p, vec3<f32>(0.0, 1.0, 0.0), l) * cloud_shadow(p);
     // Light scattered inside the water, brighter on wave faces toward the sun.
     let hemi = mix(lights.ambient_ground.rgb, lights.ambient_sky.rgb, 0.8) * lights.ambient_sky.w;
     let sss = pow(max(dot(v, -l), 0.0), 4.0) * max(slope.x * l.x + slope.y * l.z, 0.0) * 6.0;
@@ -775,7 +806,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     // Sun
     let l = normalize(-lights.sun_direction.xyz);
-    let sun_vis = sun_shadow(in.world_pos, n, l);
+    let sun_vis = sun_shadow(in.world_pos, n, l) * cloud_shadow(in.world_pos);
     color += brdf(n, v, l, albedo, roughness, metallic) * lights.sun_color.rgb * sun_vis;
     // Thin leaves and blades let light through: a soft glow on the side
     // away from the sun, brightest when looking toward it.
@@ -845,6 +876,9 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         let haze_p = pow(1.0 - abs(dir.y), 6.0) * min(lights.fog.w * 40.0, 1.0);
         let fc = fog_color(dir);
         c = mix(c, fc, haze_p);
+        // Below the horizon (seen past the edge of the land from up high)
+        // there's only distant haze, the color far land fades into.
+        c = mix(c, fc, smoothstep(0.0, -0.04, dir.y));
         let far_p = camera.position.xyz + dir * 90.0;
         c = mix(c, fc, mist_factor(camera.position.xyz, far_p));
         c += light_scatter(camera.position.xyz, dir, 90.0);
