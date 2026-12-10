@@ -78,8 +78,41 @@ fn gallery_spot() -> Vec3 {
 /// The terrain: a fine heightfield whose vertex colors tint the ground
 /// textures, and whose vertex alpha picks the texture layer: 0 sand, 0.5
 /// meadow soil, 1 rock.
-fn terrain_mesh() -> Mesh {
-    let mut m = Mesh::heightfield(320.0, 320.0, 400, height);
+/// Size of the terrain (and the water's depth map), centered on the origin.
+const TERRAIN_SIZE: f32 = 320.0;
+/// Terrain tiles per side; each has two coarser LOD versions.
+const TERRAIN_TILES: u32 = 8;
+
+/// One terrain tile (`cells` quads a side, with a skirt) with the ground
+/// layers and tints painted into its vertex colors.
+fn terrain_tile(tx: u32, tz: u32, cells: u32, skirt: f32) -> Mesh {
+    let size = TERRAIN_SIZE / TERRAIN_TILES as f32;
+    let mut m = Mesh::heightfield_tile(-TERRAIN_SIZE * 0.5 + tx as f32 * size, -TERRAIN_SIZE * 0.5 + tz as f32 * size, size, cells, skirt, height);
+    paint_terrain(&mut m);
+    m
+}
+
+/// Water depth below the surface across the terrain, for the water's
+/// shallows and foam (red, linear 0..1 = 0..4 m, stored as sRGB).
+fn water_depth_texture(n: usize) -> Vec<u8> {
+    let mut px = vec![0u8; n * n * 4];
+    for y in 0..n {
+        for x in 0..n {
+            // The texture wraps: its first half covers 0..+160 m, the second -160..0.
+            let to_world = |i: usize| {
+                let u = (i as f32 + 0.5) / n as f32;
+                if u < 0.5 { u * TERRAIN_SIZE } else { (u - 1.0) * TERRAIN_SIZE }
+            };
+            let d = ((WATER_LEVEL - height(to_world(x), to_world(y))) / 4.0).clamp(0.0, 1.0);
+            let srgb = if d <= 0.0031308 { d * 12.92 } else { 1.055 * d.powf(1.0 / 2.4) - 0.055 };
+            let v = (srgb * 255.0 + 0.5) as u8;
+            px[(y * n + x) * 4..(y * n + x) * 4 + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    px
+}
+
+fn paint_terrain(m: &mut Mesh) {
     for v in &mut m.vertices {
         let y = v.position[1];
         let n = Vec3::from(v.normal);
@@ -97,7 +130,6 @@ fn terrain_mesh() -> Mesh {
         c = c.lerp(c * Vec4::new(0.55, 0.57, 0.62, 1.0), wet);
         v.color = [c.x, c.y, c.z, a.clamp(0.0, 1.0)];
     }
-    m
 }
 
 /// Meadow color at (x, z): lush, dry and dark patches at two scales.
@@ -369,7 +401,8 @@ fn sphere_dir(seed: u32) -> Vec3 {
 
 /// A pine: the trunk (sculpted), and whorls of needle boughs on cards
 /// (drawn with the needle texture). Returns (trunk, boughs).
-fn pine(seed: u32, lod: bool) -> (Mesh, Mesh) {
+/// `lod` 0 = full detail, 1 = middle distance, 2 = far away / far shadows.
+fn pine(seed: u32, lod: u32) -> (Mesh, Mesh) {
     let mut s = Sculpt::new();
     let bark = srgb(0.9, 0.88, 0.86);
     let h = 8.0 + hash(seed) * 4.0;
@@ -380,13 +413,13 @@ fn pine(seed: u32, lod: bool) -> (Mesh, Mesh) {
         s.add(Shape::capsule(Vec3::new(0.0, 0.6, 0.0), Vec3::new(a.cos(), -0.3, a.sin()) * 0.75, 0.16, 0.05), bark).blend(0.25).noise(0.02, 6.0);
     }
     // Dead branch stubs on the bare lower trunk.
-    for b in 0..if lod { 0 } else { 7u32 } {
+    for b in 0..if lod > 0 { 0 } else { 7u32 } {
         let y = 0.9 + hash(seed * 13 + b) * 1.2;
         let a = hash(seed * 17 + b) * std::f32::consts::TAU;
         let d = Vec3::new(a.cos(), -0.15, a.sin());
         s.add(Shape::capsule(Vec3::new(0.0, y, 0.0), Vec3::new(0.0, y, 0.0) + d * (0.4 + hash(seed + b) * 0.5), 0.06, 0.035), srgb(0.6, 0.58, 0.55)).blend(0.04);
     }
-    let trunk = s.mesh(if lod { 0.2 } else { 0.06 });
+    let trunk = s.mesh([0.085, 0.2, 0.4][lod.min(2) as usize]);
 
     let mut m = Mesh::default();
     let whorls = 14;
@@ -399,6 +432,10 @@ fn pine(seed: u32, lod: bool) -> (Mesh, Mesh) {
         let shade = 0.75 + 0.25 * f;
         for b in 0..count {
             k += 7;
+            // Far away, every other bough (drawn wider) is enough.
+            if lod == 2 && b % 2 == 1 {
+                continue;
+            }
             let a = (b as f32 + hash(k) * 0.6) / count as f32 * std::f32::consts::TAU + w as f32 * 0.9;
             let droop = 0.25 + 0.35 * (1.0 - f) + hash(k + 2) * 0.15;
             let d = Vec3::new(a.cos(), -droop, a.sin()).normalize();
@@ -409,9 +446,9 @@ fn pine(seed: u32, lod: bool) -> (Mesh, Mesh) {
             let outer = (Vec4::ONE * (shade * 1.05)).with_w(1.0);
             // A flat bough and two tilted ones around it for volume (far
             // away, two crossed ones a little wider).
-            let tilts: &[f32] = if lod { &[0.55, -0.55] } else { &[0.0, 0.9, -0.9] };
+            let tilts: &[f32] = if lod > 0 { &[0.55, -0.55] } else { &[0.0, 0.9, -0.9] };
             for &tilt in tilts {
-                let up = Quat::from_axis_angle(d, tilt) * side * len * if lod { 0.42 } else { 0.36 };
+                let up = Quat::from_axis_angle(d, tilt) * side * len * [0.36, 0.42, 0.55][lod.min(2) as usize];
                 card(&mut m, root + d * len * 0.5, d * len * 0.5, up, normal, inner, outer);
             }
         }
@@ -744,6 +781,15 @@ fn sculpt_lod(renderer: &mut Renderer, s: &Sculpt, fine: f32, coarse: f32, far: 
     full
 }
 
+/// Upload a chain of ever simpler meshes, switching at each distance.
+fn lod_chain(renderer: &mut Renderer, meshes: &[&Mesh], distances: &[f32]) -> MeshHandle {
+    let handles: Vec<MeshHandle> = meshes.iter().map(|m| renderer.add_mesh(m)).collect();
+    for (k, d) in distances.iter().enumerate() {
+        renderer.set_lod(handles[k], Some(handles[k + 1]), *d);
+    }
+    handles[0]
+}
+
 /// Upload a mesh with a simpler stand-in beyond `far` meters.
 fn mesh_lod(renderer: &mut Renderer, full: &Mesh, low: &Mesh, far: f32) -> MeshHandle {
     let a = renderer.add_mesh(full);
@@ -753,7 +799,6 @@ fn mesh_lod(renderer: &mut Renderer, full: &Mesh, low: &Mesh, far: f32) -> MeshH
 }
 
 fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
-    let terrain = renderer.add_mesh(&terrain_mesh());
     // Ground layers, in order: sand, meadow soil, rock.
     let sand_tex = renderer.add_texture(&sand_texture(), MAT_TEX as u32, MAT_TEX as u32);
     renderer.add_texture(&soil_texture(), MAT_TEX as u32, MAT_TEX as u32);
@@ -765,7 +810,19 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
         Some(t) => Material::layered(t, 3.0).with_texture_bump(0.012),
         None => Material::color(0.4, 0.5, 0.3),
     };
-    world.spawn((Transform::default(), MeshRenderer::new(terrain, ground_mat)));
+    // The terrain in tiles, each with two coarser versions for distance
+    // (0.8 m, 2 m and 5 m between vertices), so far ground and the far
+    // shadow cascades cost little, and tiles out of view aren't drawn.
+    for tz in 0..TERRAIN_TILES {
+        for tx in 0..TERRAIN_TILES {
+            let full = renderer.add_mesh(&terrain_tile(tx, tz, 50, 0.6));
+            let mid = renderer.add_mesh(&terrain_tile(tx, tz, 20, 1.5));
+            let far = renderer.add_mesh(&terrain_tile(tx, tz, 8, 4.0));
+            renderer.set_lod(full, Some(mid), 75.0);
+            renderer.set_lod(mid, Some(far), 160.0);
+            world.spawn((Transform::default(), MeshRenderer::new(full, ground_mat)));
+        }
+    }
     // Textured, bumpy stone for the ruins and rock for boulders (mesh space).
     let textured = |tex: Option<TextureHandle>, tile: f32, bump: f32, rough: f32| {
         let m = Material::color(1.0, 1.0, 1.0).with_roughness(rough);
@@ -778,18 +835,22 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     let rock_mat = textured(rock_tex, 2.2, 0.02, 0.9);
 
     let plane = renderer.add_mesh(&Mesh::plane(1.0));
+    let water_mat = match renderer.add_texture(&water_depth_texture(MAT_TEX), MAT_TEX as u32, MAT_TEX as u32) {
+        Some(t) => Material::water(0.04, 0.16, 0.2).with_water_depth(t, TERRAIN_SIZE, 4.0),
+        None => Material::water(0.04, 0.16, 0.2),
+    };
     let water = world.spawn((
         Transform::from_translation(Vec3::new(0.0, WATER_LEVEL, 0.0)).with_scale(Vec3::new(320.0, 1.0, 320.0)),
-        MeshRenderer::new(plane, Material::water(0.04, 0.16, 0.2)).without_shadows(),
+        MeshRenderer::new(plane, water_mat).without_shadows(),
     ));
 
     // The ruins on the headland.
     let ruin_center = Vec3::new(24.0, 0.0, 6.0);
     let ground = |x: f32, z: f32| Vec3::new(x, height(x, z) - 0.15, z);
-    let arch_mesh = sculpt_lod(renderer, &arch(), 0.07, 0.16, 45.0);
+    let arch_mesh = sculpt_lod(renderer, &arch(), 0.075, 0.17, 35.0);
     let at = ruin_center + Vec3::new(0.0, 0.0, -5.0);
     world.spawn((Transform::from_translation(ground(at.x, at.z)).with_rotation(Quat::from_rotation_y(0.35)), MeshRenderer::new(arch_mesh, stone_mat)));
-    let columns: Vec<MeshHandle> = (0..4).map(|i| sculpt_lod(renderer, &column(2.5 + i as f32 * 1.3, i), 0.06, 0.14, 45.0)).collect();
+    let columns: Vec<MeshHandle> = (0..4).map(|i| sculpt_lod(renderer, &column(2.5 + i as f32 * 1.3, i), 0.065, 0.15, 35.0)).collect();
     for k in 0..9 {
         let a = k as f32 / 9.0 * std::f32::consts::TAU + 0.2;
         let p = ruin_center + Vec3::new(a.cos() * 7.5, 0.0, a.sin() * 7.5);
@@ -805,7 +866,7 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     }
     // Stretches of the old wall around the ring of columns, and the floor.
     for (k, (a, len, h)) in [(0.35f32, 6.5f32, 3.2f32), (1.35, 4.5, 2.2), (5.4, 3.5, 1.5)].iter().enumerate() {
-        let wall = sculpt_lod(renderer, &ruined_wall(k as u32 + 3, *len, *h), 0.055, 0.14, 40.0);
+        let wall = sculpt_lod(renderer, &ruined_wall(k as u32 + 3, *len, *h), 0.065, 0.16, 35.0);
         let p = ruin_center + Vec3::new(a.cos() * 9.6, 0.0, a.sin() * 9.6);
         let rot = Quat::from_rotation_y(-a - std::f32::consts::FRAC_PI_2);
         world.spawn((Transform::from_translation(ground(p.x, p.z) + Vec3::Y * 0.05).with_rotation(rot), MeshRenderer::new(wall, stone_mat)));
@@ -814,7 +875,7 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     world.spawn((Transform::default(), MeshRenderer::new(floor, stone_mat.with_roughness(0.8))));
 
     // The material gallery: roughness left to right, three materials.
-    let sphere = renderer.add_mesh(&Mesh::sphere(48, 32));
+    let sphere = mesh_lod(renderer, &Mesh::sphere(48, 32), &Mesh::sphere(16, 10), 30.0);
     let plinth = renderer.add_mesh(&Mesh::beveled_box(Vec3::new(11.0, 1.2, 5.0), 0.08));
     let gallery = gallery_spot();
     let gy = gallery.y;
@@ -860,16 +921,14 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     };
     let pines: Vec<(MeshHandle, MeshHandle)> = (0..4)
         .map(|i| {
-            let (t, b) = pine(i + 1, false);
-            let (lt, lb) = pine(i + 1, true);
-            (mesh_lod(renderer, &t, &lt, 40.0), mesh_lod(renderer, &b, &lb, 55.0))
+            let levels: Vec<(Mesh, Mesh)> = (0..3).map(|l| pine(i + 1, l)).collect();
+            (lod_chain(renderer, &[&levels[0].0, &levels[1].0, &levels[2].0], &[30.0, 70.0]), lod_chain(renderer, &[&levels[0].1, &levels[1].1, &levels[2].1], &[45.0, 90.0]))
         })
         .collect();
     let leafy: Vec<(MeshHandle, MeshHandle)> = (0..4)
         .map(|i| {
-            let (t, b) = broadleaf(i + 7, false);
-            let (lt, lb) = broadleaf(i + 7, true);
-            (mesh_lod(renderer, &t, &lt, 40.0), mesh_lod(renderer, &b, &lb, 55.0))
+            let levels: Vec<(Mesh, Mesh)> = (0..3).map(|l| broadleaf(i + 7, l)).collect();
+            (lod_chain(renderer, &[&levels[0].0, &levels[1].0, &levels[2].0], &[30.0, 70.0]), lod_chain(renderer, &[&levels[0].1, &levels[1].1, &levels[2].1], &[45.0, 90.0]))
         })
         .collect();
     let pebbles: Vec<MeshHandle> = (0..5).map(|i| renderer.add_mesh(&rock(i + 1, 0.3))).collect();
@@ -1454,7 +1513,7 @@ fn grow(s: &mut Sculpt, tips: &mut Vec<(Vec3, Vec3, f32)>, start: Vec3, dir: Vec
 /// A broadleaf tree that branches like a real one: a flared trunk forks
 /// into limbs, those into smaller limbs, with clusters of leaf cards at
 /// every tip. Returns (wood, leaves).
-fn broadleaf(seed: u32, lod: bool) -> (Mesh, Mesh) {
+fn broadleaf(seed: u32, lod: u32) -> (Mesh, Mesh) {
     let mut s = Sculpt::new();
     let bark = srgb(0.8, 0.82, 0.8);
     let h = 2.6 + hash(seed) * 1.6;
@@ -1467,7 +1526,7 @@ fn broadleaf(seed: u32, lod: bool) -> (Mesh, Mesh) {
     let mut tips = Vec::new();
     let lean = deflect(Vec3::Y, 0.06 + hash(seed + 9) * 0.08, seed + 10);
     grow(&mut s, &mut tips, Vec3::new(0.0, -0.3, 0.0), lean, h, 0.36, 4, seed * 101 + 17, bark);
-    let wood = s.mesh(if lod { 0.18 } else { 0.065 });
+    let wood = s.mesh([0.08, 0.18, 0.35][lod.min(2) as usize]);
 
     let center = tips.iter().map(|t| t.1).sum::<Vec3>() / tips.len().max(1) as f32;
     let reach = tips.iter().map(|t| (t.1 - center).length()).fold(1.0, f32::max) + 1.0;
@@ -1478,8 +1537,8 @@ fn broadleaf(seed: u32, lod: bool) -> (Mesh, Mesh) {
         // layered sprays instead of separate balls.
         let size = (0.55 + len * 0.2).min(1.1);
         let cards = (20.0 + len * 8.0).min(36.0) as u32;
-        let cards = if lod { cards / 3 } else { cards };
-        let grow_card = if lod { 1.7 } else { 1.0 };
+        let cards = cards / [1, 3, 8][lod.min(2) as usize];
+        let grow_card = [1.0, 1.7, 2.6][lod.min(2) as usize];
         for _ in 0..cards {
             k += 5;
             let t = hash(k + 1).sqrt();

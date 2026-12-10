@@ -82,6 +82,55 @@ impl Mesh {
         m
     }
 
+    /// One square tile of a heightfield in world coordinates: `size` meters
+    /// wide from (`x0`, `z0`), `cells` quads a side, with a skirt hanging
+    /// `skirt` meters down around its edge. Tiles of different resolutions
+    /// can sit side by side (for level of detail): the skirts fill the
+    /// cracks where their edges don't quite meet. Normals come from the
+    /// height function, so a coarse tile still shades like the fine one.
+    pub fn heightfield_tile(x0: f32, z0: f32, size: f32, cells: u32, skirt: f32, height: impl Fn(f32, f32) -> f32) -> Self {
+        let n = cells.max(1);
+        let step = size / n as f32;
+        let e = step.min(0.5) * 0.5;
+        let normal = |x: f32, z: f32| Vec3::new(height(x - e, z) - height(x + e, z), 2.0 * e, height(x, z - e) - height(x, z + e)).normalize();
+        let mut m = Mesh::default();
+        for j in 0..=n {
+            for i in 0..=n {
+                let (x, z) = (x0 + i as f32 * step, z0 + j as f32 * step);
+                m.vertices.push(Vertex::new(Vec3::new(x, height(x, z), z), normal(x, z), Vec2::new(x, z)));
+            }
+        }
+        let row = n + 1;
+        for j in 0..n {
+            for i in 0..n {
+                let a = j * row + i;
+                let (b, c, d) = (a + 1, a + row, a + row + 1);
+                m.indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        if skirt > 0.0 {
+            // Walk the border; each edge vertex gets a copy hanging below it.
+            let mut ring: Vec<u32> = (0..n).collect();
+            ring.extend((0..n).map(|j| j * row + n));
+            ring.extend((0..n).map(|i| n * row + n - i));
+            ring.extend((0..n).map(|j| (n - j) * row));
+            let base = m.vertices.len() as u32;
+            for &k in &ring {
+                let mut v = m.vertices[k as usize];
+                v.position[1] -= skirt;
+                m.vertices.push(v);
+            }
+            let count = ring.len() as u32;
+            for r in 0..count {
+                let (a, b) = (ring[r as usize], ring[((r + 1) % count) as usize]);
+                let (c, d) = (base + r, base + (r + 1) % count);
+                // Both windings: a crack can be seen from either side.
+                m.indices.extend_from_slice(&[a, c, b, b, c, d, a, b, c, b, d, c]);
+            }
+        }
+        m
+    }
+
     /// Unit cube centered at the origin.
     pub fn cube() -> Self {
         // (normal, u, v) with u × v = normal so each quad winds CCW.

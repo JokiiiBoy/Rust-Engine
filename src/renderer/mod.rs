@@ -1162,8 +1162,10 @@ impl Renderer {
 
     /// Level of detail: draw `lod` (a simpler version of `mesh`, same origin
     /// and size) instead of `mesh` beyond `distance` meters from the camera,
-    /// and in all but the nearest shadow cascade. Every instance of `mesh`
-    /// switches; `None` turns it off again. LOD meshes can have their own LOD.
+    /// Every instance of `mesh` switches; `None` turns it off again. LOD
+    /// meshes can have their own LOD. Shadow cascade `i` steps at least `i`
+    /// levels down the chain (the nearest cascade follows the camera rule
+    /// only), since each covers more ground with the same shadow map.
     pub fn set_lod(&mut self, mesh: MeshHandle, lod: Option<MeshHandle>, distance: f32) {
         let count = self.meshes.len();
         if let Some(m) = self.meshes.get_mut(mesh.0 as usize) {
@@ -1171,13 +1173,13 @@ impl Renderer {
         }
     }
 
-    /// The mesh to draw at squared distance `d2` (camera) or in a far
-    /// shadow cascade (`far_shadow`), following LOD links.
-    fn pick_lod(&self, mesh: MeshHandle, d2: f32, far_shadow: bool) -> MeshHandle {
+    /// The mesh to draw at squared distance `d2` from the camera, at least
+    /// `min_steps` levels down its LOD chain.
+    fn pick_lod(&self, mesh: MeshHandle, d2: f32, min_steps: usize) -> MeshHandle {
         let mut m = mesh;
-        for _ in 0..4 {
+        for step in 0..4 {
             match self.meshes[m.0 as usize].lod {
-                Some((lod, d)) if far_shadow || d2 > d * d => m = lod,
+                Some((lod, d)) if step < min_steps || d2 > d * d => m = lod,
                 _ => break,
             }
         }
@@ -1437,7 +1439,14 @@ impl Renderer {
                         },
                         m.detail_scale.max(1e-3),
                         // Triplanar flag, plus relief depth above 1.
-                        if m.texture_mapping == TextureMapping::Triplanar && m.texture.is_some() { 1.0 + m.texture_bump.max(0.0) } else { 0.0 },
+                        // (Water with a depth map: minus its depth range.)
+                        if m.texture_mapping == TextureMapping::Triplanar && m.texture.is_some() {
+                            1.0 + m.texture_bump.max(0.0)
+                        } else if m.detail == Detail::Water && m.texture.is_some() {
+                            -m.texture_bump.max(0.01)
+                        } else {
+                            0.0
+                        },
                     ],
                     wind: [m.wind.max(0.0), cutout, m.translucency.max(0.0), r.cull_distance.max(0.0)],
                 },
@@ -1511,15 +1520,15 @@ impl Renderer {
         let view_frustum = Frustum::new(view_proj, true);
         let any_lod = self.meshes.iter().any(|m| m.lod.is_some());
         // Keeps the instances that pass `keep`, swapped to their LOD mesh
-        // (`far_shadow` = always the LOD), grouped into batches.
-        let cull = |raw: &mut Vec<InstanceRaw>, keep: &dyn Fn(&Candidate) -> bool, far_shadow: bool| {
+        // (at least `min_steps` down), grouped into batches.
+        let cull = |raw: &mut Vec<InstanceRaw>, keep: &dyn Fn(&Candidate) -> bool, min_steps: usize| {
             let mut picked: Vec<(BatchKey, u32)> = self
                 .scratch
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| keep(c))
                 .map(|(i, c)| {
-                    let mesh = if any_lod { self.pick_lod(c.key.3, c.center.distance_squared(eye), far_shadow) } else { c.key.3 };
+                    let mesh = if any_lod { self.pick_lod(c.key.3, c.center.distance_squared(eye), min_steps) } else { c.key.3 };
                     ((c.key.0, c.key.1, c.key.2, mesh), i as u32)
                 })
                 .collect();
@@ -1538,13 +1547,13 @@ impl Renderer {
             batches
         };
         let in_range = |c: &Candidate| c.cull_distance <= 0.0 || c.center.distance_squared(eye) < (c.cull_distance + c.radius).powi(2);
-        pass_batches.push(cull(&mut raw, &|c| in_range(c) && view_frustum.contains(c.center, c.radius), false));
+        pass_batches.push(cull(&mut raw, &|c| in_range(c) && view_frustum.contains(c.center, c.radius), 0));
         if lighting.shadows {
             for (i, m) in cascades.iter().enumerate().take(cascade_count) {
                 let frustum = Frustum::new(Mat4::from_cols_array_2d(m), false);
                 // Casters smaller than about a texel can't show in this cascade.
                 let min_radius = extents[i] * 2.0 / self.config.shadow_map_size as f32;
-                pass_batches.push(cull(&mut raw, &|c| !c.key.1 && c.radius > min_radius && in_range(c) && frustum.contains(c.center, c.radius), i > 0));
+                pass_batches.push(cull(&mut raw, &|c| !c.key.1 && c.radius > min_radius && in_range(c) && frustum.contains(c.center, c.radius), i));
             }
         }
         if raw.len() > self.instance_capacity {

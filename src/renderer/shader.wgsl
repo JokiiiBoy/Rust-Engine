@@ -744,7 +744,7 @@ fn sky_env(dir: vec3<f32>) -> vec3<f32> {
 
 // Water: reflections of the sky with Fresnel, sun glints and a deep body color.
 // rgb = color, a = how much of it is reflection (for screen-space reflections).
-fn shade_water(p: vec3<f32>, deep: vec3<f32>, strength: f32, scale: f32, footprint: f32) -> vec4<f32> {
+fn shade_water(p: vec3<f32>, deep: vec3<f32>, strength: f32, scale: f32, footprint: f32, depth: f32) -> vec4<f32> {
     let t = lights.sky.z;
     let slope = water_slope(p.xz, t, max(scale, 0.05), footprint) * strength;
     let n = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
@@ -759,10 +759,45 @@ fn shade_water(p: vec3<f32>, deep: vec3<f32>, strength: f32, scale: f32, footpri
     // Light scattered inside the water, brighter on wave faces toward the sun.
     let hemi = mix(lights.ambient_ground.rgb, lights.ambient_sky.rgb, 0.8) * lights.ambient_sky.w;
     let sss = pow(max(dot(v, -l), 0.0), 4.0) * max(slope.x * l.x + slope.y * l.z, 0.0) * 6.0;
-    let body = deep * (hemi * 1.4 + lights.sun_color.rgb * (max(l.y, 0.0) * 0.18 + sss) * shadow);
-    let spec = brdf(n, v, l, vec3<f32>(0.0), 0.06, 0.0) * lights.sun_color.rgb * shadow;
+    var body = deep * (hemi * 1.4 + lights.sun_color.rgb * (max(l.y, 0.0) * 0.18 + sss) * shadow);
+    var spec = brdf(n, v, l, vec3<f32>(0.0), 0.06, 0.0) * lights.sun_color.rgb * shadow;
+    var fres = fresnel;
+    if depth >= 0.0 {
+        // Light goes down to the bottom and back up; red is absorbed first,
+        // so shallow water is clear and sandy, deep water blue-green.
+        let path = depth * (1.0 + 1.0 / max(n_dot_v, 0.25));
+        // Lake water: murky, so the bottom fades within a meter or two.
+        let through = exp(-path * vec3<f32>(1.1, 0.62, 0.75));
+        let sun_in = lights.sun_color.rgb * max(l.y, 0.0) * shadow;
+        // Only where the bottom still shows (deep water skips all this).
+        let seen = max(through.g, through.b);
+        if seen > 0.02 {
+            // Caustics: light focused by the waves into a moving net on the
+            // sand, fading with depth and with distance.
+            var caustic = 1.0;
+            let near = clamp(1.6 - footprint * 4.0, 0.0, 1.0) * exp(-depth * 0.8);
+            if near > 0.01 {
+                let q = p.xz * 1.4 + slope * 2.0;
+                let c = abs(noise3(vec3<f32>(q, t * 0.6)) - 0.5);
+                caustic = 0.8 + 0.9 * pow(1.0 - c * 2.0, 8.0) * near;
+            }
+            // Silt darkens the bottom as it deepens.
+            let bottom = vec3<f32>(0.42, 0.38, 0.29) * exp(-depth * 0.35) * (hemi + sun_in * caustic * 0.8);
+            body = mix(body, bottom, through);
+        }
+        // Foam where the water meets the shore, in lapping, broken bands.
+        let edge = 1.0 - smoothstep(0.0, 0.2, depth);
+        if edge > 0.0 {
+            let lap = sin(depth * 30.0 - t * 1.6 + p.x * 0.35 + p.z * 0.25) * 0.5 + 0.5;
+            let breakup = noise3(vec3<f32>(p.xz * 2.5, t * 0.3));
+            let foam = clamp(edge * smoothstep(0.4, 0.8, breakup * 0.7 + lap * 0.45 + edge * 0.25), 0.0, 1.0) * clamp(1.5 - footprint * 3.0, 0.0, 1.0);
+            body = mix(body, vec3<f32>(0.7) * (hemi + sun_in), foam * 0.75);
+            spec *= 1.0 - foam;
+            fres *= 1.0 - foam * 0.8;
+        }
+    }
     let ldr_reflection = select(reflection, aces(reflection), lights.sky_sun.w > 0.5);
-    return vec4<f32>(aces(body * (1.0 - fresnel) + spec) + ldr_reflection * fresnel, fresnel);
+    return vec4<f32>(aces(body * (1.0 - fres) + spec) + ldr_reflection * fres, fres);
 }
 
 // Auras: seen through walls, a faint fill with a bright glowing silhouette.
@@ -973,7 +1008,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         n = bumped_n;
     }
     if kind > 6.5 && kind < 7.5 {
-        let w = shade_water(in.world_pos, albedo, in.detail.y, in.detail.z, footprint);
+        // detail.w < 0: a depth map in the texture, |detail.w| meters deep at 1.
+        let has_depth = in.detail.w < -0.005 && in.extra.z > 0.5;
+        let w = shade_water(in.world_pos, select(albedo, in.color.rgb, has_depth), in.detail.y, in.detail.z, footprint, select(-1.0, texel.r * -in.detail.w, has_depth));
         // With screen-space reflections on, alpha tells the post pass how
         // reflective this pixel is (1 - reflectivity; everything else is 1).
         let a = select(1.0, 1.0 - clamp(w.a, 0.02, 0.98), lights.counts.w > 0u);

@@ -211,6 +211,19 @@ impl Material {
     pub fn water(r: f32, g: f32, b: f32) -> Self {
         Self { roughness: 0.04, ..Self::color(r, g, b) }.with_detail(Detail::Water, 1.0, 1.0)
     }
+    /// Water that knows how deep it is: `texture`'s red channel (linear,
+    /// 0..1 = 0..`max_depth` meters) is the depth below the surface, laid
+    /// over the world `size` meters wide, centered on the origin (wrapped:
+    /// pixel u maps to x = u * size for u < 0.5, (u - 1) * size above).
+    /// Shallow water shows its lit, sandy bottom with caustics, the color
+    /// deepens with depth (reds absorbed first), and foam laps the shore.
+    pub fn with_water_depth(mut self, texture: TextureHandle, size: f32, max_depth: f32) -> Self {
+        self.texture = Some(texture);
+        self.texture_mapping = TextureMapping::World;
+        self.texture_scale = size;
+        self.texture_bump = max_depth;
+        self
+    }
 }
 
 /// A physically based sky: sunlight scattered by air (blue sky, red
