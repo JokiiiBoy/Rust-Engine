@@ -1,5 +1,6 @@
 //! Graphics showcase: a lake among hills with stone ruins, a material gallery,
-//! pines and lanterns, through a full day and night.
+//! branching trees, rocks, logs, ferns, a jetty and lanterns, through a full
+//! day and night. Every model and texture is generated in code.
 //!
 //! Shows cascaded shadows, the physical sky (sunsets, clouds, stars and
 //! moon), aerial perspective, animated water with reflections, cut-out
@@ -160,15 +161,6 @@ fn arch() -> Mesh {
         s.paint(Shape::ellipsoid(Vec3::new(1.0, 0.8, 1.0)), srgb(0.45, 0.52, 0.32)).at(Vec3::new(x, 0.0, 0.0)).noise(0.25, 2.5);
     }
     s.mesh(0.07)
-}
-
-fn boulder(seed: u32) -> Mesh {
-    let mut s = Sculpt::new();
-    s.add(Shape::ellipsoid(Vec3::new(1.3, 0.8, 1.0)), srgb(0.95, 0.95, 0.95)).noise(0.22, 1.3);
-    s.add(Shape::ellipsoid(Vec3::new(0.8, 0.6, 0.7)), srgb(0.9, 0.9, 0.9)).at(Vec3::new(0.7 * (hash(seed) - 0.5), 0.4, 0.5)).blend(0.4).noise(0.15, 2.0);
-    // Moss on top.
-    s.paint(Shape::ellipsoid(Vec3::new(1.4, 0.4, 1.1)), srgb(0.45, 0.6, 0.3)).at(Vec3::new(0.0, 0.75, 0.0)).noise(0.2, 2.5);
-    s.mesh(0.08)
 }
 
 /// A tiny RGBA painter for procedural foliage textures: soft-edged strokes
@@ -381,7 +373,19 @@ fn pine(seed: u32) -> (Mesh, Mesh) {
     let bark = srgb(0.9, 0.88, 0.86);
     let h = 8.0 + hash(seed) * 4.0;
     s.add(Shape::capsule(Vec3::new(0.0, -0.3, 0.0), Vec3::new(0.0, h, 0.0), 0.3, 0.05), bark).noise(0.03, 5.0);
-    let trunk = s.mesh(0.08);
+    // Root flare.
+    for r in 0..4u32 {
+        let a = (r as f32 + hash(seed * 7 + r) * 0.7) / 4.0 * std::f32::consts::TAU;
+        s.add(Shape::capsule(Vec3::new(0.0, 0.6, 0.0), Vec3::new(a.cos(), -0.3, a.sin()) * 0.75, 0.16, 0.05), bark).blend(0.25).noise(0.02, 6.0);
+    }
+    // Dead branch stubs on the bare lower trunk.
+    for b in 0..7u32 {
+        let y = 0.9 + hash(seed * 13 + b) * 1.2;
+        let a = hash(seed * 17 + b) * std::f32::consts::TAU;
+        let d = Vec3::new(a.cos(), -0.15, a.sin());
+        s.add(Shape::capsule(Vec3::new(0.0, y, 0.0), Vec3::new(0.0, y, 0.0) + d * (0.4 + hash(seed + b) * 0.5), 0.06, 0.035), srgb(0.6, 0.58, 0.55)).blend(0.04);
+    }
+    let trunk = s.mesh(0.06);
 
     let mut m = Mesh::default();
     let whorls = 14;
@@ -414,50 +418,6 @@ fn pine(seed: u32) -> (Mesh, Mesh) {
         card(&mut m, Vec3::new(0.0, h + 0.2, 0.0), Vec3::Y * 0.75, r * 0.3, Vec3::Y, Vec4::ONE, Vec4::ONE);
     }
     (trunk, m)
-}
-
-/// A broadleaf tree: a sculpted trunk forking into branches, each ending in
-/// a lobe of leaf cards. Normals point out from the crown, so it shades as
-/// one soft mass; the inside of the crown is darker. Returns (wood, leaves).
-fn leafy_tree(seed: u32) -> (Mesh, Mesh) {
-    let mut s = Sculpt::new();
-    let bark = srgb(0.82, 0.84, 0.82);
-    let h = 3.0 + hash(seed) * 1.4;
-    s.add(Shape::capsule(Vec3::new(0.0, -0.3, 0.0), Vec3::new(0.0, h, 0.0), 0.34, 0.2), bark).noise(0.04, 3.0);
-    let crown = Vec3::new(0.0, h + 2.4, 0.0);
-    let mut lobes = vec![(crown + Vec3::new(0.0, 1.0, 0.0), 2.0)];
-    let count = 6;
-    for k in 0..count {
-        let a = k as f32 / count as f32 * std::f32::consts::TAU + hash(seed * 5 + k) * 0.8;
-        let r = 1.9 + hash(seed * 7 + k) * 0.8;
-        let y = -0.6 + hash(seed * 9 + k) * 1.6;
-        lobes.push((crown + Vec3::new(a.cos() * r, y, a.sin() * r), 1.5 + hash(seed * 11 + k) * 0.5));
-    }
-    for (c, _) in &lobes {
-        let from = Vec3::new(0.0, h - 0.5, 0.0);
-        s.add(Shape::capsule(from, from.lerp(*c, 0.85), 0.17, 0.06), bark).blend(0.15).noise(0.02, 4.0);
-    }
-    let wood = s.mesh(0.09);
-
-    let mut m = Mesh::default();
-    let mut k = seed * 5000;
-    for (c, r) in &lobes {
-        for _ in 0..34 {
-            k += 5;
-            let p = *c + sphere_dir(k) * r * (0.35 + 0.65 * hash(k + 2).sqrt());
-            let q = Quat::from_axis_angle(sphere_dir(k + 3), hash(k + 4) * std::f32::consts::TAU);
-            let size = 0.6 + hash(k + 6) * 0.25;
-            let out = p - crown;
-            let normal = out.normalize_or(Vec3::Y) + Vec3::Y * 0.4;
-            // Ambient occlusion: deep inside the crown, and underneath, is dark.
-            let depth = (out.length() / 3.6).clamp(0.0, 1.0);
-            let ao = (0.35 + 0.65 * smooth(0.1, 0.95, depth)) * (0.72 + 0.28 * smooth(-2.0, 1.5, out.y));
-            let tint = 0.9 + hash(k + 8) * 0.2;
-            let col = (Vec4::ONE * ao * tint).with_w(1.0);
-            card(&mut m, p, q * Vec3::X * size, q * Vec3::Y * size, normal, col, col);
-        }
-    }
-    (wood, m)
 }
 
 /// Grass tuft cards: three crossed, slightly leaning cards with the grass
@@ -781,6 +741,7 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     let rock_tex = renderer.add_texture(&rock_texture(), MAT_TEX as u32, MAT_TEX as u32);
     let stone_tex = renderer.add_texture(&stone_texture(), MAT_TEX as u32, MAT_TEX as u32);
     let bark_tex = renderer.add_texture(&bark_texture(), MAT_TEX as u32, MAT_TEX as u32);
+    let plank_tex = renderer.add_texture(&plank_texture(), MAT_TEX as u32, MAT_TEX as u32);
     let ground_mat = match sand_tex {
         Some(t) => Material::layered(t, 3.0).with_texture_bump(0.012),
         None => Material::color(0.4, 0.5, 0.3),
@@ -816,10 +777,22 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
         let mesh = columns[(k * 7 + 3) % columns.len()];
         world.spawn((Transform::from_translation(ground(p.x, p.z)).with_rotation(Quat::from_rotation_y(hash(k as u32) * 6.0)), MeshRenderer::new(mesh, stone_mat)));
     }
-    // A fallen drum lying in the grass.
-    let drum = renderer.add_mesh(&Mesh::cylinder(24));
-    let p = ruin_center + Vec3::new(3.0, 0.0, 3.5);
-    world.spawn((Transform::from_translation(ground(p.x, p.z) + Vec3::Y * 0.55).with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(0.4)).with_scale(Vec3::new(0.9, 1.6, 0.9)), MeshRenderer::new(drum, stone_mat)));
+    // Fallen drums lying in the grass.
+    let drums: Vec<MeshHandle> = (0..2).map(|i| renderer.add_mesh(&fallen_drum(i))).collect();
+    for (k, (dx, dz, yaw)) in [(3.0f32, 3.5f32, 0.4f32), (-4.6, 1.8, 2.1), (1.2, -8.6, 1.0)].iter().enumerate() {
+        let p = ruin_center + Vec3::new(*dx, 0.0, *dz);
+        let rot = Quat::from_rotation_y(*yaw) * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        world.spawn((Transform::from_translation(ground(p.x, p.z) + Vec3::Y * 0.5).with_rotation(rot), MeshRenderer::new(drums[k % 2], stone_mat)));
+    }
+    // Stretches of the old wall around the ring of columns, and the floor.
+    for (k, (a, len, h)) in [(0.35f32, 6.5f32, 3.2f32), (1.35, 4.5, 2.2), (5.4, 3.5, 1.5)].iter().enumerate() {
+        let wall = renderer.add_mesh(&ruined_wall(k as u32 + 3, *len, *h));
+        let p = ruin_center + Vec3::new(a.cos() * 9.6, 0.0, a.sin() * 9.6);
+        let rot = Quat::from_rotation_y(-a - std::f32::consts::FRAC_PI_2);
+        world.spawn((Transform::from_translation(ground(p.x, p.z) + Vec3::Y * 0.05).with_rotation(rot), MeshRenderer::new(wall, stone_mat)));
+    }
+    let floor = renderer.add_mesh(&flagstones(ruin_center, 6.6));
+    world.spawn((Transform::default(), MeshRenderer::new(floor, stone_mat.with_roughness(0.8))));
 
     // The material gallery: roughness left to right, three materials.
     let sphere = renderer.add_mesh(&Mesh::sphere(48, 32));
@@ -872,13 +845,18 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
             (renderer.add_mesh(&t), renderer.add_mesh(&b))
         })
         .collect();
-    let leafy: Vec<(MeshHandle, MeshHandle)> = (0..3)
+    let leafy: Vec<(MeshHandle, MeshHandle)> = (0..4)
         .map(|i| {
-            let (t, b) = leafy_tree(i + 7);
+            let (t, b) = broadleaf(i + 7);
             (renderer.add_mesh(&t), renderer.add_mesh(&b))
         })
         .collect();
-    let boulders: Vec<MeshHandle> = (0..3).map(|i| renderer.add_mesh(&boulder(i))).collect();
+    let boulders: Vec<MeshHandle> = (0..5).map(|i| renderer.add_mesh(&rock(i + 1, 0.085))).collect();
+    let pebbles: Vec<MeshHandle> = (0..5).map(|i| renderer.add_mesh(&rock(i + 1, 0.3))).collect();
+    let outcrops: Vec<MeshHandle> = (0..3).map(|i| renderer.add_mesh(&outcrop(i + 1))).collect();
+    let logs: Vec<MeshHandle> = (0..2).map(|i| renderer.add_mesh(&log(i + 1))).collect();
+    let stumps: Vec<MeshHandle> = (0..2).map(|i| renderer.add_mesh(&stump(i + 1))).collect();
+    let mut woods_spots = Vec::new();
     let bark = textured(bark_tex, 1.1, 0.035, 0.92);
     let mut placed = 0;
     for i in 0..4000u32 {
@@ -896,6 +874,12 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
         }
         let slope = (height(x + 1.0, z) - height(x - 1.0, z)).abs() + (height(x, z + 1.0) - height(x, z - 1.0)).abs();
         if slope > 1.8 {
+            // Rock breaks through on the steep slopes.
+            if slope > 2.2 && hash(i + 777) < 0.35 {
+                let rot = Quat::from_rotation_y(hash(i) * 6.3);
+                let s = 0.8 + hash(i + 5) * 0.7;
+                world.spawn((Transform::from_translation(Vec3::new(x, y - 1.9 * s, z)).with_rotation(rot).with_uniform_scale(s), MeshRenderer::new(outcrops[(i % 3) as usize], rock_mat)));
+            }
             continue;
         }
         // Woods in clumps: thin out where a broad noise says meadow.
@@ -904,6 +888,7 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
             continue;
         }
         placed += 1;
+        woods_spots.push(Vec3::new(x, y, z));
         let s = 0.75 + hash(i + 999) * 0.6;
         let pick = hash(i + 31);
         let rot = Quat::from_rotation_y(hash(i) * 6.3);
@@ -914,14 +899,90 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
             world.spawn((t, MeshRenderer::new(trunk, bark.with_wind(0.03))));
             world.spawn((t, MeshRenderer::new(boughs, foliage(needles, 0.35, 0.03))));
         } else if pick < 0.88 {
-            let (wood, crown) = leafy[(i % 3) as usize];
+            let (wood, crown) = leafy[(i % 4) as usize];
             let t = Transform::from_translation(at).with_rotation(rot).with_uniform_scale(s);
             world.spawn((t, MeshRenderer::new(wood, bark.with_wind(0.05))));
             world.spawn((t, MeshRenderer::new(crown, foliage(leaves, 0.8, 0.05))));
+        } else if pick < 0.94 {
+            let b = boulders[(i % 5) as usize];
+            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.35, z)).with_rotation(rot).with_uniform_scale(s * 1.1), MeshRenderer::new(b, rock_mat)));
+        } else if pick < 0.97 {
+            // Logs are built upright: lay them down along the slope.
+            let lay = rot * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+            world.spawn((Transform::from_translation(Vec3::new(x, y + 0.12, z)).with_rotation(lay), MeshRenderer::new(logs[(i % 2) as usize], bark)));
         } else {
-            let b = boulders[(i % 3) as usize];
-            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.3, z)).with_rotation(rot).with_uniform_scale(s * 1.3), MeshRenderer::new(b, rock_mat)));
+            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.05, z)).with_rotation(rot), MeshRenderer::new(stumps[(i % 2) as usize], bark)));
         }
+    }
+
+    // Undergrowth in and around the woods: ferns and bushes.
+    let fern_tex = renderer.add_texture(&fern_texture(), FOLIAGE_TEX as u32, FOLIAGE_TEX as u32);
+    let ferns: Vec<MeshHandle> = (0..3).map(|i| renderer.add_mesh(&fern(i + 3))).collect();
+    let bushes: Vec<(MeshHandle, MeshHandle)> = (0..3)
+        .map(|i| {
+            let (st, lv) = bush(i + 5);
+            (renderer.add_mesh(&st), renderer.add_mesh(&lv))
+        })
+        .collect();
+    let fern_mat = foliage(fern_tex, 0.6, 0.4).with_roughness(0.9);
+    for (j, spot) in woods_spots.iter().enumerate() {
+        for c in 0..3u32 {
+            let k = j as u32 * 17 + c * 5 + 9000;
+            let off = Vec2::new(hash(k) - 0.5, hash(k + 1) - 0.5) * 7.0;
+            let (x, z) = (spot.x + off.x, spot.z + off.y);
+            let y = height(x, z);
+            if y < WATER_LEVEL + 0.8 || Vec2::new(x - ruin_center.x, z - ruin_center.z).length() < 11.0 {
+                continue;
+            }
+            let rot = Quat::from_rotation_y(hash(k + 2) * 6.3);
+            let sc = 0.7 + hash(k + 3) * 0.6;
+            let t = Transform::from_translation(Vec3::new(x, y - 0.05, z)).with_rotation(rot).with_uniform_scale(sc);
+            if hash(k + 4) < 0.7 {
+                world.spawn((t, MeshRenderer::new(ferns[(k % 3) as usize], fern_mat).without_shadows().with_cull_distance(60.0)));
+            } else {
+                let (st, lv) = bushes[(k % 3) as usize];
+                world.spawn((t, MeshRenderer::new(st, bark).with_cull_distance(110.0)));
+                world.spawn((t, MeshRenderer::new(lv, foliage(leaves, 0.7, 0.15)).with_cull_distance(110.0)));
+            }
+        }
+    }
+
+    // A jetty out into the lake, where the shore faces the ruins.
+    let deck = match plank_tex {
+        Some(t) => Material::color(1.0, 1.0, 1.0).with_roughness(0.85).with_triplanar_texture(t, 2.0).with_texture_bump(0.006),
+        None => Material::color(0.5, 0.42, 0.33).with_roughness(0.85),
+    };
+    let lake = Vec3::new(-4.0, 0.0, -14.0);
+    if let Some(shore) = (0..120).map(|a| a as f32 / 120.0 * std::f32::consts::TAU + 2.2).find_map(|a| {
+        // March out from the middle of the lake to the shore; take a gently
+        // sloping one with deep enough water in front.
+        let dir = Vec3::new(a.cos(), 0.0, a.sin());
+        let r = (4..60).map(|r| r as f32).find(|r| {
+            let p = lake + dir * *r;
+            height(p.x, p.z) > WATER_LEVEL + 0.3
+        })?;
+        let land = lake + dir * (r + 1.0);
+        let deep = lake + dir * (r - 7.0);
+        let back = lake + dir * (r + 5.0);
+        (height(back.x, back.z) < WATER_LEVEL + 2.5 && height(deep.x, deep.z) < WATER_LEVEL - 0.5).then_some((land, dir))
+    }) {
+        let (land, dir) = shore;
+        let jetty_mesh = renderer.add_mesh(&jetty(8.0));
+        let yaw = Quat::from_rotation_arc(Vec3::Z, -dir);
+        world.spawn((Transform::from_translation(Vec3::new(land.x, WATER_LEVEL - 0.15, land.z) - dir * 0.5).with_rotation(yaw), MeshRenderer::new(jetty_mesh, deck)));
+    }
+
+    // Pebbles and stones along the shore.
+    for i in 0..30000u32 {
+        let x = (hash(i * 5 + 3) - 0.5) * 150.0;
+        let z = (hash(i * 5 + 4) - 0.5) * 150.0;
+        let y = height(x, z);
+        if !(WATER_LEVEL - 0.3..WATER_LEVEL + 0.5).contains(&y) || hash(i + 61) < 0.88 {
+            continue;
+        }
+        let rot = Quat::from_rotation_y(hash(i) * 6.3) * Quat::from_rotation_x(hash(i + 1) * 0.5) * Quat::from_rotation_z(hash(i + 2) * 0.5);
+        let sc = 0.08 + hash(i + 3).powi(3) * 0.3;
+        world.spawn((Transform::from_translation(Vec3::new(x, y - sc * 0.3, z)).with_rotation(rot).with_uniform_scale(sc), MeshRenderer::new(pebbles[(i % 5) as usize], rock_mat).without_shadows().with_cull_distance(45.0)));
     }
 
     // Meadows: grass tufts tinted like the ground they grow in, wild
@@ -952,7 +1013,9 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
             // thinning out (not stopping) on steeper ground and up high.
             let d = Vec2::new(x + 4.0, z + 6.0).length();
             let keep = (1.5 - d / 70.0).clamp(0.3, 1.0) * smooth(1.0, 0.45, slope) * smooth(18.0, 13.0, y) * smooth(0.6, 1.1, y - WATER_LEVEL);
-            if hash(i + 11) > keep {
+            // Only a little grass between the ruin's flagstones.
+            let on_floor = Vec2::new(x - ruin_center.x, z - ruin_center.z).length() < 6.2;
+            if hash(i + 11) > keep * if on_floor { 0.2 } else { 1.0 } {
                 continue;
             }
             n_grass += 1;
@@ -1303,4 +1366,399 @@ fn main() -> anyhow::Result<()> {
         config,
         Demo { scene: None, fly: FlyCamera { speed: 10.0, ..Default::default() }, fx: Effects::default(), hours: 16.8, paused: false, touring: true, tour_time: 0.0, show_panel: true, fps: 60.0 },
     )
+}
+
+// ---- Procedural props: branching trees, rocks, ruins, logs, ferns, a dock ----
+
+/// `d` turned away from itself by `angle`, around a random perpendicular axis.
+fn deflect(d: Vec3, angle: f32, seed: u32) -> Vec3 {
+    let axis = Quat::from_axis_angle(d, hash(seed) * std::f32::consts::TAU) * d.any_orthonormal_vector();
+    Quat::from_axis_angle(axis, angle) * d
+}
+
+/// One limb of a tree, in two slightly bent segments, forking into smaller
+/// limbs until they get thin; the ends (and their lengths) go to `tips`.
+#[allow(clippy::too_many_arguments)]
+fn grow(s: &mut Sculpt, tips: &mut Vec<(Vec3, f32)>, start: Vec3, dir: Vec3, len: f32, radius: f32, depth: u32, seed: u32, bark: Vec4) {
+    let mid = start + dir * len * 0.5;
+    // Limbs curve upward toward the light as they grow.
+    let d2 = (deflect(dir, 0.22, seed) + Vec3::Y * 0.18).normalize();
+    let end = mid + d2 * len * 0.5;
+    let r_end = radius * 0.68;
+    let r_mid = (radius + r_end) * 0.5;
+    s.add(Shape::capsule(start, mid, radius, r_mid), bark).blend(radius * 0.5).noise(radius * 0.1, 3.0 / radius.max(0.1));
+    s.add(Shape::capsule(mid, end, r_mid, r_end), bark).blend(radius * 0.3);
+    if depth == 0 || r_end < 0.045 {
+        tips.push((end, len));
+        return;
+    }
+    let kids = 2 + u32::from(hash(seed + 3) < 0.5);
+    for c in 0..kids {
+        let k = seed.wrapping_mul(7).wrapping_add(c * 13 + 1);
+        let at = if c == 0 { end } else { mid.lerp(end, 0.25 + hash(k) * 0.75) };
+        let spread = if c == 0 { 0.25 + hash(k + 1) * 0.3 } else { 0.6 + hash(k + 1) * 0.5 };
+        let nd = (deflect(d2, spread, k + 2) + Vec3::Y * 0.2).normalize();
+        let r = r_end * if c == 0 { 0.82 } else { 0.62 };
+        grow(s, tips, at, nd, len * (0.6 + hash(k + 4) * 0.2), r, depth - 1, k.wrapping_mul(3).wrapping_add(5), bark);
+    }
+    // The odd leafy twig along the limb itself, so crowns aren't hollow.
+    if depth <= 2 {
+        tips.push((mid, len * 0.6));
+    }
+}
+
+/// A broadleaf tree that branches like a real one: a flared trunk forks
+/// into limbs, those into smaller limbs, with clusters of leaf cards at
+/// every tip. Returns (wood, leaves).
+fn broadleaf(seed: u32) -> (Mesh, Mesh) {
+    let mut s = Sculpt::new();
+    let bark = srgb(0.8, 0.82, 0.8);
+    let h = 2.6 + hash(seed) * 1.6;
+    // Root flare.
+    for r in 0..5u32 {
+        let a = (r as f32 + hash(seed * 3 + r) * 0.6) / 5.0 * std::f32::consts::TAU;
+        let out = Vec3::new(a.cos(), 0.0, a.sin());
+        s.add(Shape::capsule(Vec3::new(0.0, 0.7, 0.0), out * (0.8 + hash(seed + r) * 0.4) - Vec3::Y * 0.25, 0.2, 0.07), bark).blend(0.3).noise(0.02, 6.0);
+    }
+    let mut tips = Vec::new();
+    let lean = deflect(Vec3::Y, 0.06 + hash(seed + 9) * 0.08, seed + 10);
+    grow(&mut s, &mut tips, Vec3::new(0.0, -0.3, 0.0), lean, h, 0.36, 4, seed * 101 + 17, bark);
+    let wood = s.mesh(0.065);
+
+    let center = tips.iter().map(|t| t.0).sum::<Vec3>() / tips.len().max(1) as f32;
+    let reach = tips.iter().map(|t| (t.0 - center).length()).fold(1.0, f32::max) + 1.0;
+    let mut m = Mesh::default();
+    let mut k = seed * 7919;
+    for (tip, len) in &tips {
+        let size = (0.7 + len * 0.25).min(1.4);
+        let cards = 16 + (len * 8.0) as u32;
+        for _ in 0..cards.min(34) {
+            k += 5;
+            let p = *tip + sphere_dir(k) * size * (0.3 + 0.9 * hash(k + 2).sqrt());
+            let q = Quat::from_axis_angle(sphere_dir(k + 3), hash(k + 4) * std::f32::consts::TAU);
+            let card_size = 0.45 + hash(k + 6) * 0.25;
+            let out = p - center;
+            let normal = out.normalize_or(Vec3::Y) + Vec3::Y * 0.45;
+            let depth = (out.length() / reach).clamp(0.0, 1.0);
+            let ao = (0.3 + 0.7 * smooth(0.15, 0.9, depth)) * (0.7 + 0.3 * smooth(-2.0, 1.5, out.y));
+            let tint = 0.88 + hash(k + 8) * 0.24;
+            let col = (Vec4::new(1.0, 1.0 - hash(k + 9) * 0.08, 0.95, 1.0) * ao * tint).with_w(1.0);
+            card(&mut m, p, q * Vec3::X * card_size, q * Vec3::Y * card_size, normal, col, col);
+        }
+    }
+    (wood, m)
+}
+
+/// A rock with flat fractured faces, bedding layers and moss on top,
+/// meshed with voxels of `cell` meters (coarse ones for pebbles).
+fn rock(seed: u32, cell: f32) -> Mesh {
+    let mut s = Sculpt::new();
+    let r = Vec3::new(1.2 + hash(seed) * 0.5, 0.7 + hash(seed + 1) * 0.4, 0.9 + hash(seed + 2) * 0.4);
+    s.add(Shape::ellipsoid(r), Vec4::ONE).noise(0.12, 1.4);
+    s.add(Shape::ellipsoid(r * 0.7), srgb(0.93, 0.93, 0.92)).at(Vec3::new(r.x * 0.5 * (hash(seed + 3) - 0.5), r.y * 0.35, r.z * 0.4)).blend(0.35).noise(0.1, 2.0);
+    // Fracture planes: big boxes cutting flat faces off the sides and top.
+    for f in 0..4u32 {
+        let n = (sphere_dir(seed * 17 + f) * Vec3::new(1.0, 0.6, 1.0) + Vec3::Y * 0.3).normalize();
+        // Cut 70-90% of the way out to the surface in that direction.
+        let depth = (r * n).length() * (0.7 + hash(seed * 5 + f) * 0.2);
+        let rot = Quat::from_rotation_arc(Vec3::Y, n);
+        s.subtract(Shape::rounded_box(Vec3::new(6.0, 2.0, 6.0), 0.0)).at(n * (depth + 1.0)).rotated(rot).blend(0.06).noise(0.03, 3.0);
+    }
+    // Bedding: thin grooves along the layers, slightly tilted.
+    let tilt = Quat::from_rotation_z(hash(seed + 7) * 0.4 - 0.2);
+    let mut y = -r.y + 0.25;
+    while y < r.y {
+        s.subtract(Shape::rounded_box(Vec3::new(5.0, 0.035, 5.0), 0.0)).at(Vec3::new(0.0, y, 0.0)).rotated(tilt).blend(0.04).noise(0.03, 4.0);
+        y += 0.22 + hash((y * 50.0) as u32 + seed) * 0.2;
+    }
+    s.paint(Shape::ellipsoid(Vec3::new(r.x * 1.2, r.y * 0.5, r.z * 1.2)), srgb(0.45, 0.58, 0.3)).at(Vec3::new(0.0, r.y * 0.95, 0.0)).blend(0.15).noise(0.25, 2.5);
+    s.mesh(cell)
+}
+
+/// A rock outcrop: a few big fractured blocks leaning together.
+fn outcrop(seed: u32) -> Mesh {
+    let mut s = Sculpt::new();
+    for b in 0..4u32 {
+        let k = seed * 31 + b * 7;
+        let size = Vec3::new(1.0 + hash(k) * 0.8, 0.8 + hash(k + 1) * 0.9, 0.9 + hash(k + 2) * 0.7);
+        let at = Vec3::new((hash(k + 3) - 0.5) * 2.6, size.y * 0.4, (hash(k + 4) - 0.5) * 2.2);
+        let rot = Quat::from_rotation_y(hash(k + 5) * 6.0) * Quat::from_rotation_x((hash(k + 6) - 0.5) * 0.5);
+        s.add(Shape::ellipsoid(size), Vec4::splat(0.9 + hash(k + 8) * 0.1).with_w(1.0)).at(at).rotated(rot).blend(0.3).noise(0.14, 1.1);
+    }
+    // Fracture faces through the whole group, and bedding grooves.
+    for f in 0..5u32 {
+        let n = (sphere_dir(seed * 19 + f) * Vec3::new(1.0, 0.5, 1.0) + Vec3::Y * 0.2).normalize();
+        let rot = Quat::from_rotation_arc(Vec3::Y, n);
+        s.subtract(Shape::rounded_box(Vec3::new(12.0, 4.0, 12.0), 0.0)).at(n * (1.6 + hash(seed * 3 + f) * 0.8 + 2.0) + Vec3::Y * 0.8).rotated(rot).blend(0.08).noise(0.05, 2.0);
+    }
+    let tilt = Quat::from_rotation_x(hash(seed + 7) * 0.3 - 0.15);
+    for b in 0..3u32 {
+        s.subtract(Shape::rounded_box(Vec3::new(10.0, 0.05, 10.0), 0.0)).at(Vec3::Y * (0.4 + b as f32 * 0.55 + hash(seed + b) * 0.1)).rotated(tilt).blend(0.05).noise(0.04, 3.0);
+    }
+    s.paint(Shape::ellipsoid(Vec3::new(3.0, 0.9, 3.0)), srgb(0.48, 0.58, 0.32)).at(Vec3::new(0.0, 2.6, 0.0)).blend(0.3).noise(0.4, 1.5);
+    s.paint(Shape::ellipsoid(Vec3::new(3.5, 0.6, 3.0)), srgb(0.5, 0.52, 0.36)).at(Vec3::new(0.0, -0.3, 0.0)).blend(0.3).noise(0.3, 2.0);
+    s.mesh(0.1)
+}
+
+/// A broken wall of dressed stone blocks in staggered courses; the top
+/// crumbles away unevenly and a few blocks are missing or out of line.
+fn ruined_wall(seed: u32, length: f32, height: f32) -> Mesh {
+    let mut s = Sculpt::new();
+    let course = 0.42;
+    let mut row = 0;
+    let mut y = 0.0;
+    while y < height {
+        let mut x = -length * 0.5 - if row % 2 == 1 { 0.35 } else { 0.0 };
+        while x < length * 0.5 {
+            let k = seed * 1000 + row * 97 + ((x + 50.0) * 10.0) as u32;
+            let w = 0.6 + hash(k) * 0.35;
+            let cx = (x + w * 0.5).clamp(-length * 0.5 + w * 0.5, length * 0.5 - w * 0.5);
+            // How high the wall still stands here.
+            let f = (cx / length + 0.5).clamp(0.0, 1.0);
+            let top = height * (0.35 + 0.65 * (1.0 - (f * 2.0 - 1.0 - (hash(seed) - 0.5)).abs()).powf(0.7)) + (hash(k + 1) - 0.5) * 0.5;
+            let lost = y > 0.5 && hash(k + 2) < 0.06;
+            if y + course <= top && !lost {
+                let shade = 0.88 + hash(k + 3) * 0.14;
+                let push = (hash(k + 4) - 0.5) * 0.08 * (y / height);
+                let rot = Quat::from_rotation_y((hash(k + 5) - 0.5) * 0.06) * Quat::from_rotation_z((hash(k + 6) - 0.5) * 0.03);
+                s.add(Shape::rounded_box(Vec3::new(w - 0.05, course - 0.05, 0.62 + hash(k + 7) * 0.06), 0.05), (stone() * shade).with_w(1.0))
+                    .at(Vec3::new(cx, y + course * 0.5, push))
+                    .rotated(rot)
+                    .noise(0.018, 5.0);
+            }
+            x += w;
+        }
+        y += course;
+        row += 1;
+    }
+    // A footing course, moss along the foot and grime under the top.
+    s.add(Shape::rounded_box(Vec3::new(length + 0.3, 0.35, 0.85), 0.06), (stone() * 0.9).with_w(1.0)).at(Vec3::new(0.0, -0.1, 0.0)).noise(0.03, 3.0);
+    s.paint(Shape::rounded_box(Vec3::new(length + 1.0, 0.9, 1.4), 0.3), srgb(0.42, 0.5, 0.3)).at(Vec3::new(0.0, -0.1, 0.0)).blend(0.25).noise(0.35, 2.0);
+    s.mesh(0.055)
+}
+
+/// A fallen column drum: fluted, chipped, with moss on its upper side.
+fn fallen_drum(seed: u32) -> Mesh {
+    let mut s = Sculpt::new();
+    s.add(Shape::cylinder(1.1, 0.46, 0.45, 0.05), stone()).noise(0.02, 3.0);
+    for k in 0..10 {
+        let a = k as f32 / 10.0 * std::f32::consts::TAU;
+        s.subtract(Shape::capsule(Vec3::new(0.0, -0.7, 0.0), Vec3::new(0.0, 0.7, 0.0), 0.06, 0.06)).at(Vec3::new(a.cos() * 0.47, 0.0, a.sin() * 0.47)).blend(0.03);
+    }
+    // A chunk broken off one rim.
+    s.subtract(Shape::ellipsoid(Vec3::new(0.35, 0.3, 0.3))).at(Vec3::new(0.4, 0.55, 0.1 * (hash(seed) - 0.5))).noise(0.05, 3.0);
+    s.paint(Shape::ellipsoid(Vec3::new(0.7, 0.7, 0.4)), srgb(0.45, 0.55, 0.3)).at(Vec3::new(0.0, 0.0, 0.5)).blend(0.2).noise(0.2, 3.0);
+    s.mesh(0.045)
+}
+
+/// Flagstones for the ruin's floor: irregular slabs, some sunk or tilted,
+/// with grass taking the gaps and missing patches. Positions are absolute
+/// (the slabs follow the ground).
+fn flagstones(center: Vec3, radius: f32) -> Mesh {
+    let mut m = Mesh::default();
+    let cell = 0.95;
+    let n = (radius / cell) as i32 + 1;
+    for j in -n..=n {
+        for i in -n..=n {
+            let k = ((i + 100) * 1000 + j + 100) as u32;
+            let p = Vec2::new(i as f32 * cell + (hash(k) - 0.5) * 0.12 + if j % 2 == 0 { 0.0 } else { cell * 0.5 }, j as f32 * cell * 0.8);
+            let d = p.length();
+            let worn = fbm(Vec3::new(p.x, 0.0, p.y) * 0.25 + Vec3::splat(4.0)) * 0.5 + 0.5;
+            if d > radius - 0.4 + (hash(k + 1) - 0.5) * 1.5 || hash(k + 2) < 0.12 || worn < 0.32 {
+                continue;
+            }
+            let (x, z) = (center.x + p.x, center.z + p.y);
+            let size = Vec3::new(cell - 0.08 - hash(k + 3) * 0.12, 0.16, cell * 0.8 - 0.08 - hash(k + 4) * 0.1);
+            let slope_x = height(x + 0.4, z) - height(x - 0.4, z);
+            let slope_z = height(x, z + 0.4) - height(x, z - 0.4);
+            let rot = Quat::from_rotation_z(-slope_x * 1.2 + (hash(k + 5) - 0.5) * 0.06) * Quat::from_rotation_x(slope_z * 1.2 + (hash(k + 6) - 0.5) * 0.06) * Quat::from_rotation_y((hash(k + 7) - 0.5) * 0.08);
+            let shade = 0.82 + hash(k + 8) * 0.18;
+            let col = (stone() * shade).with_w(1.0);
+            let y = height(x, z) - 0.02 - hash(k + 9) * 0.05;
+            m.append(&Mesh::rounded_box(size, 0.04, 1), Mat4::from_rotation_translation(rot, Vec3::new(x, y, z)), col);
+        }
+    }
+    m
+}
+
+/// A fallen log with broken ends, a branch stub and moss on top, built
+/// upright (so the bark texture runs along it) and laid down at spawn.
+fn log(seed: u32) -> Mesh {
+    let mut s = Sculpt::new();
+    let bark = srgb(0.75, 0.75, 0.72);
+    let len = 3.5 + hash(seed) * 2.5;
+    s.add(Shape::capsule(Vec3::new(0.0, -len * 0.5, 0.0), Vec3::new(0.0, len * 0.5, 0.0), 0.34, 0.27), bark).noise(0.025, 4.0);
+    s.add(Shape::capsule(Vec3::new(0.0, len * 0.1, 0.0), Vec3::new(0.7, len * 0.1 + 0.6, 0.2), 0.1, 0.06), bark).blend(0.12);
+    // Broken ends, showing paler wood.
+    let wood = srgb(0.95, 0.8, 0.6);
+    s.subtract(Shape::rounded_box(Vec3::new(2.0, 1.0, 2.0), 0.0)).at(Vec3::new(0.0, len * 0.5 + 0.3, 0.0)).rotated(Quat::from_rotation_x(0.5)).noise(0.08, 4.0).color(wood);
+    s.subtract(Shape::rounded_box(Vec3::new(2.0, 1.0, 2.0), 0.0)).at(Vec3::new(0.0, -len * 0.5 - 0.35, 0.0)).rotated(Quat::from_rotation_z(0.3)).noise(0.06, 5.0).color(wood);
+    s.paint(Shape::capsule(Vec3::new(-0.3, -len * 0.4, 0.0), Vec3::new(-0.3, len * 0.3, 0.0), 0.3, 0.25), srgb(0.42, 0.55, 0.28)).blend(0.12).noise(0.15, 3.0);
+    s.mesh(0.05)
+}
+
+/// A sawn stump with its roots spreading into the ground.
+fn stump(seed: u32) -> Mesh {
+    let mut s = Sculpt::new();
+    let bark = srgb(0.78, 0.78, 0.75);
+    let h = 0.5 + hash(seed) * 0.4;
+    s.add(Shape::cylinder(h + 0.3, 0.42, 0.36, 0.04), bark).at(Vec3::new(0.0, (h - 0.3) * 0.5, 0.0)).noise(0.025, 5.0);
+    for r in 0..5u32 {
+        let a = (r as f32 + hash(seed + r) * 0.5) / 5.0 * std::f32::consts::TAU;
+        s.add(Shape::capsule(Vec3::new(0.0, h * 0.4, 0.0), Vec3::new(a.cos(), -0.2, a.sin()) * 0.85, 0.16, 0.05), bark).blend(0.18).noise(0.02, 6.0);
+    }
+    // The cut face: pale wood, a little weathered.
+    s.subtract(Shape::rounded_box(Vec3::new(2.0, 1.0, 2.0), 0.0)).at(Vec3::new(0.0, h + 0.5, 0.0)).rotated(Quat::from_rotation_x(0.12)).noise(0.01, 8.0).color(srgb(0.85, 0.72, 0.52));
+    s.mesh(0.035)
+}
+
+/// A fern frond (sRGB, transparent background): a stem up the card with
+/// leaflets in pairs, shrinking toward the tip.
+fn fern_texture() -> Vec<u8> {
+    let n = FOLIAGE_TEX as f32;
+    let mut c = Canvas::new(FOLIAGE_TEX, Vec3::new(0.22, 0.38, 0.1));
+    let stem = Vec3::new(0.25, 0.35, 0.12);
+    let base = Vec2::new(n * 0.5, n * 0.99);
+    let tip = Vec2::new(n * 0.5, n * 0.03);
+    c.stroke(base, tip, 3.5, 1.0, stem, stem * 1.2);
+    let pairs = 22;
+    for i in 0..pairs {
+        let f = i as f32 / pairs as f32;
+        let at = base.lerp(tip, 0.06 + f * 0.92);
+        let len = n * 0.42 * (1.0 - f).powf(0.8) * (0.9 + hash(i + 400) * 0.15) + 6.0;
+        for sgn in [-1.0f32, 1.0] {
+            let d = Vec2::new(sgn * 0.93, -0.36).normalize();
+            let side = Vec2::new(-d.y, d.x);
+            // Each leaflet is a row of small lobes along its own midrib.
+            let lobes = (len / 7.0) as u32 + 2;
+            for l in 0..lobes {
+                let t = l as f32 / lobes as f32;
+                let p = at + d * len * t;
+                let size = (1.0 - t * 0.85) * n * 0.022 + 2.0;
+                let g = Vec3::new(0.24, 0.42, 0.1) * (0.85 + 0.3 * hash(i * 31 + l + (sgn > 0.0) as u32 * 7)) * (0.9 + 0.2 * f);
+                c.leaf(p, (d * 0.3 + side * 1.0).normalize(), size * 1.3, size, g);
+                c.leaf(p, (d * 0.3 - side * 1.0).normalize(), size * 1.3, size, g * 0.9);
+            }
+            c.stroke(at, at + d * len, 1.4, 0.5, stem, stem);
+        }
+    }
+    c.bytes()
+}
+
+/// A fern: fronds arching out from the middle, two cards each (one for the
+/// rising part and one for the drooping end).
+fn fern(seed: u32) -> Mesh {
+    let mut m = Mesh::default();
+    let fronds = 7 + (hash(seed) * 4.0) as u32;
+    for f in 0..fronds {
+        let a = (f as f32 + hash(seed * 3 + f) * 0.6) / fronds as f32 * std::f32::consts::TAU;
+        let out = Vec3::new(a.cos(), 0.0, a.sin());
+        let side = Vec3::new(-a.sin(), 0.0, a.cos());
+        let len = 0.8 + hash(seed * 7 + f) * 0.5;
+        let rise = 0.55 + hash(seed * 11 + f) * 0.35;
+        let i = m.vertices.len() as u32;
+        // A curved strip: the frond rises, then arches over.
+        let segs = 4;
+        for s in 0..=segs {
+            let t = s as f32 / segs as f32;
+            let p = out * len * t + Vec3::Y * len * rise * (t * 2.0 - t * t * 1.5);
+            let w = 0.28 * len * (1.0 - t * 0.6);
+            let n = (Vec3::Y * 1.5 + out * (t - 0.3)).normalize();
+            let ao = 0.55 + 0.45 * t;
+            let col = Vec4::new(ao, ao, ao, 1.0);
+            // The texture's stem runs bottom (v = 1) to top (v = 0).
+            m.vertices.push(Vertex::new(p - side * w, n, Vec2::new(0.0, 1.0 - t)).with_color(col));
+            m.vertices.push(Vertex::new(p + side * w, n, Vec2::new(1.0, 1.0 - t)).with_color(col));
+        }
+        for s in 0..segs {
+            let b = i + s * 2;
+            m.indices.extend_from_slice(&[b, b + 2, b + 1, b + 1, b + 2, b + 3]);
+            m.indices.extend_from_slice(&[b, b + 1, b + 2, b + 1, b + 3, b + 2]);
+        }
+    }
+    m
+}
+
+/// A low bush: leaf cards in a squat dome around a few stems. Returns
+/// (stems, leaves).
+fn bush(seed: u32) -> (Mesh, Mesh) {
+    let mut s = Sculpt::new();
+    let bark = srgb(0.7, 0.7, 0.68);
+    let mut ends = Vec::new();
+    for b in 0..4u32 {
+        let d = (deflect(Vec3::Y, 0.5 + hash(seed + b) * 0.4, seed * 13 + b)).normalize();
+        let e = d * (0.8 + hash(seed * 5 + b) * 0.4);
+        s.add(Shape::capsule(Vec3::new(0.0, -0.1, 0.0), e, 0.07, 0.04), bark).blend(0.05);
+        ends.push(e);
+    }
+    let stems = s.mesh(0.035);
+    let r = Vec3::new(1.1 + hash(seed) * 0.4, 0.8 + hash(seed + 1) * 0.3, 1.0 + hash(seed + 2) * 0.4);
+    let center = Vec3::Y * r.y * 0.65;
+    let mut m = Mesh::default();
+    for c in 0..90u32 {
+        let k = seed * 3331 + c * 5;
+        let dir = sphere_dir(k);
+        let dir = Vec3::new(dir.x, dir.y.abs() * 0.8 + 0.1, dir.z);
+        let p = center + dir * r * (0.45 + 0.6 * hash(k + 2).sqrt()) - Vec3::Y * 0.15;
+        let q = Quat::from_axis_angle(sphere_dir(k + 3), hash(k + 4) * std::f32::consts::TAU);
+        let size = 0.42 + hash(k + 6) * 0.2;
+        let out = p - center;
+        let ao = (0.35 + 0.65 * smooth(0.2, 1.0, out.length() / r.max_element())) * (0.7 + 0.3 * smooth(-0.6, 0.8, out.y));
+        let col = (Vec4::ONE * ao * (0.9 + hash(k + 8) * 0.2)).with_w(1.0);
+        card(&mut m, p, q * Vec3::X * size, q * Vec3::Y * size, out.normalize_or(Vec3::Y) + Vec3::Y * 0.5, col, col);
+    }
+    (stems, m)
+}
+
+/// Weathered planks: grey-brown wood grain with knots, along u.
+fn plank_texture() -> Vec<u8> {
+    paint(MAT_TEX, |u, v| {
+        // Eight boards across the texture, each its own shade.
+        let board = (v * 8.0).floor();
+        let fv = v * 8.0 - board;
+        let id = board as u32;
+        let warp = (pfbm(u, v, 3, 8, 3, 41) - 0.5) * 0.4;
+        let grain = pnoise(u, fv + warp * 0.1 + id as f32 * 0.37, 4, 1, 42 + id);
+        let rings = ((fv * 18.0 + warp * 6.0 + grain * 4.0) * std::f32::consts::PI).sin() * 0.5 + 0.5;
+        let fibre = pnoise(u, v, 6, 512, 43);
+        let base = Vec3::new(0.45, 0.38, 0.3).lerp(Vec3::new(0.55, 0.5, 0.44), hash(id + 7));
+        let mut c = base * (0.85 + 0.2 * rings) * (0.9 + 0.15 * fibre);
+        // Knots.
+        let (f1, _, kid) = pworley(u, v, 5, 8, 44 + id);
+        if hash(kid) < 0.18 {
+            c *= 0.6 + 0.4 * smooth(0.04, 0.12, f1);
+        }
+        // Grey weathering and dark gaps between the boards.
+        c = mix3(c, Vec3::splat(0.5), pfbm(u, v, 4, 4, 3, 45) * 0.6);
+        c * (1.0 - (1.0 - smooth(0.0, 0.05, fv.min(1.0 - fv))) * 0.75)
+    })
+}
+
+/// A small wooden jetty along +z from the origin: posts, two stringers and
+/// a deck of slightly uneven planks.
+fn jetty(length: f32) -> Mesh {
+    let mut m = Mesh::default();
+    let wood = Vec4::ONE;
+    let post = Mesh::cylinder(10);
+    let mut z = 0.0;
+    while z <= length {
+        for x in [-0.95f32, 0.95] {
+            m.append(&post, Mat4::from_scale_rotation_translation(Vec3::new(0.2, 3.0, 0.2), Quat::from_rotation_z((hash((z * 10.0) as u32 + (x > 0.0) as u32) - 0.5) * 0.05), Vec3::new(x, -0.6, z)), srgb(0.7, 0.68, 0.64));
+        }
+        z += 2.0;
+    }
+    for x in [-0.8f32, 0.8] {
+        m.add_box(Vec3::new(x, 0.75, length * 0.5), Vec3::new(0.14, 0.2, length + 0.2), Quat::IDENTITY, srgb(0.75, 0.72, 0.68));
+    }
+    let mut z = 0.15;
+    let mut k = 0u32;
+    while z < length {
+        k += 1;
+        let w = 0.24 + hash(k) * 0.04;
+        let rot = Quat::from_rotation_y((hash(k + 1) - 0.5) * 0.03) * Quat::from_rotation_z((hash(k + 2) - 0.5) * 0.02);
+        let shade = 0.85 + hash(k + 3) * 0.2;
+        m.append(&Mesh::rounded_box(Vec3::new(2.3 + (hash(k + 4) - 0.5) * 0.15, 0.06, w), 0.015, 1), Mat4::from_rotation_translation(rot, Vec3::new((hash(k + 5) - 0.5) * 0.06, 0.88, z)), (wood * shade).with_w(1.0));
+        z += w + 0.025;
+    }
+    m
 }

@@ -208,20 +208,56 @@ fn cascade_extent(i: u32) -> f32 {
     return lights.cascade_extent[i];
 }
 
+// Per-pixel rotation for the shadow taps (interleaved gradient noise),
+// set in fs_main; the scattered taps blend into a smooth penumbra.
+var<private> shadow_spin: f32 = 0.0;
+
+// Point k of n on a sunflower (Vogel) disk of radius 1, rotated by `spin`.
+fn vogel(k: i32, n: i32, spin: f32) -> vec2<f32> {
+    let r = sqrt((f32(k) + 0.5) / f32(n));
+    let a = f32(k) * 2.39996323 + spin;
+    return vec2<f32>(cos(a), sin(a)) * r;
+}
+
 // Shadow from one cascade; uv/ref already projected.
 fn sample_cascade(i: u32, uv: vec2<f32>, depth_ref: f32) -> f32 {
     if lights.counts.y == 0u {
         // Hard, pixel-edged shadows (old-school look).
         return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, i32(i), depth_ref);
     }
-    let texel = 1.0 / f32(textureDimensions(shadow_map).x);
-    var sum = 0.0;
-    for (var x = -1; x <= 1; x++) {
-        for (var y = -1; y <= 1; y++) {
-            sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(f32(x), f32(y)) * texel, i32(i), depth_ref);
+    let size = vec2<f32>(textureDimensions(shadow_map));
+    let texel = 1.0 / size.x;
+    let extent = cascade_extent(i);
+    // Meters per depth unit (the cascades are orthographic).
+    let m = lights.cascades[i];
+    let depth_m = 1.0 / max(length(vec3<f32>(m[0][2], m[1][2], m[2][2])), 1e-6);
+    // Contact hardening: find the average blocker depth nearby, then blur
+    // by how far the light travelled past it (sharp at the foot of a post,
+    // soft at the far end of a tree's shadow).
+    let search = clamp(0.5 / (2.0 * extent), 2.0 * texel, 10.0 * texel);
+    var blockers = 0.0;
+    var blocker_sum = 0.0;
+    for (var k = 0; k < 8; k++) {
+        let p = uv + vogel(k, 8, shadow_spin) * search;
+        let d = textureLoad(shadow_map, vec2<i32>(clamp(p, vec2<f32>(0.0), vec2<f32>(0.9999)) * size), i32(i), 0);
+        if d < depth_ref {
+            blockers += 1.0;
+            blocker_sum += d;
         }
     }
-    return sum / 9.0;
+    if blockers < 0.5 {
+        return 1.0;
+    }
+    let gap = max(depth_ref - blocker_sum / blockers, 0.0) * depth_m;
+    // Penumbra in meters: a little wider than the real sun's, plus a minimum
+    // of about one texel so edges never alias.
+    let penumbra = gap * 0.018 / (2.0 * extent);
+    let radius = clamp(penumbra, 1.2 * texel, 9.0 * texel);
+    var sum = 0.0;
+    for (var k = 0; k < 16; k++) {
+        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vogel(k, 16, shadow_spin + 1.3) * radius, i32(i), depth_ref);
+    }
+    return sum / 16.0;
 }
 
 // Projects into cascade i: xy = shadow-map uv, z = compare depth, w = how far
@@ -378,8 +414,18 @@ fn atmosphere(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
     return mix(color, fog_color(dir), fogged) + halo;
 }
 
-fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
-    return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - cos_theta, 5.0);
+// Split-sum environment BRDF (analytic fit): the share of reflected
+// environment light for a given f0, roughness and view angle.
+fn env_brdf(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    // Multiple scattering: rough metals lose less energy than one bounce says.
+    let single = f0 * ab.x + ab.y;
+    let energy = 1.0 + f0 * (1.0 / max(ab.x + ab.y, 0.05) - 1.0);
+    return single * energy;
 }
 
 // ---- Physical sky: single scattering by air (Rayleigh) and haze (Mie) ----
@@ -840,6 +886,7 @@ fn bump_normal(n: vec3<f32>, grad: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    shadow_spin = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
     // Derivatives must be taken in uniform control flow, so do this first.
     let grid = grid_pattern(in.world_pos, in.normal, max(in.extra.y, 0.01));
     // Surface detail, bumped through screen-space derivatives (no tangents
@@ -971,7 +1018,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // away from the camera; don't let those catch a grazing sky reflection.
     let n_dot_v = select(max(dot(n, v), 1e-4), max(abs(dot(n, v)), 0.5), in.wind.z > 0.0);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-    let f_amb = fresnel_schlick_roughness(n_dot_v, f0, roughness);
+    let f_amb = env_brdf(f0, roughness, n_dot_v);
     let hemi = mix(lights.ambient_ground.rgb, lights.ambient_sky.rgb, n.y * 0.5 + 0.5);
     let r = reflect(-v, n);
     // Smooth surfaces mirror the real sky and clouds; rough ones a gradient.
@@ -980,8 +1027,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         sky_r = mix(sky_env(r), sky_r, smoothstep(0.25, 0.55, roughness));
     }
     let env = mix(sky_r, hemi, roughness * roughness);
+    // Horizon occlusion: a bumped normal can reflect a ray into the surface
+    // itself, which would show sky where there is ground.
+    let horizon = clamp(1.0 + 1.3 * dot(r, normalize(in.normal)), 0.0, 1.0);
     let kd = (vec3<f32>(1.0) - f_amb) * (1.0 - metallic);
-    color += kd * hemi * albedo * lights.ambient_sky.w + f_amb * env;
+    color += kd * hemi * albedo * lights.ambient_sky.w + f_amb * env * horizon * horizon;
     color += albedo * in.material.z;
 
     return vec4<f32>(atmosphere(aces(color), in.world_pos), 1.0);
