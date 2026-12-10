@@ -36,7 +36,11 @@ struct Lights {
 @group(0) @binding(1) var<uniform> lights: Lights;
 @group(0) @binding(2) var shadow_map: texture_depth_2d_array;
 // Shadow pass only: the matrix of the cascade being drawn.
-@group(0) @binding(6) var<uniform> shadow_cascade: mat4x4<f32>;
+struct ShadowPass {
+    matrix: mat4x4<f32>,
+    time: vec4<f32>, // x = seconds (for wind)
+};
+@group(0) @binding(6) var<uniform> shadow_cascade: ShadowPass;
 @group(0) @binding(4) var textures: texture_2d_array<f32>;
 @group(0) @binding(5) var texture_sampler: sampler;
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
@@ -60,6 +64,7 @@ struct InstanceIn {
     @location(11) material: vec4<f32>, // roughness, metallic, emissive, unlit
     @location(12) extra: vec4<f32>,    // grid strength, grid cell size
     @location(14) detail: vec4<f32>,   // x = pattern, y = strength, z = scale, w = triplanar texture
+    @location(15) wind: vec4<f32>,     // x = sway strength (0 = still)
 };
 
 struct VertexOut {
@@ -75,11 +80,26 @@ struct VertexOut {
     @location(8) detail: vec4<f32>,
 };
 
+// Wind: plants lean with the breeze and sway, more toward their tips (by
+// height above the mesh origin), in gusts that roll across the land.
+fn wind_offset(strength: f32, height: f32, base: vec3<f32>, t: f32) -> vec3<f32> {
+    if strength <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let h = max(height, 0.0) * 0.5;
+    let gust = 0.55 + 0.45 * sin(t * 0.55 - base.x * 0.06 - base.z * 0.03);
+    let sway = sin(t * 1.7 + base.x * 0.41 + base.z * 0.27) * 0.65 + sin(t * 3.9 + base.x * 1.3 - base.z * 0.9) * 0.35;
+    let dir = vec3<f32>(0.87, 0.0, 0.5);
+    let side = vec3<f32>(-0.5, 0.0, 0.87) * sin(t * 2.3 + base.z * 0.7) * 0.3;
+    return (dir * (0.5 * gust + 0.5 * sway * gust) + side * gust) * strength * h * h;
+}
+
 @vertex
 fn vs_main(v: VertexIn, i: InstanceIn) -> VertexOut {
     let model = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
     let normal_matrix = mat3x3<f32>(i.n0, i.n1, i.n2);
-    let world = model * vec4<f32>(v.position, 1.0);
+    var world = model * vec4<f32>(v.position, 1.0);
+    world = vec4<f32>(world.xyz + wind_offset(i.wind.x, v.position.y, i.m3.xyz, lights.sky.z), 1.0);
     var out: VertexOut;
     out.clip = camera.view_proj * world;
     out.world_pos = world.xyz;
@@ -97,7 +117,8 @@ fn vs_main(v: VertexIn, i: InstanceIn) -> VertexOut {
 @vertex
 fn vs_shadow(v: VertexIn, i: InstanceIn) -> @builtin(position) vec4<f32> {
     let model = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
-    return shadow_cascade * model * vec4<f32>(v.position, 1.0);
+    let world = model * vec4<f32>(v.position, 1.0);
+    return shadow_cascade.matrix * vec4<f32>(world.xyz + wind_offset(i.wind.x, v.position.y, i.m3.xyz, shadow_cascade.time.x), 1.0);
 }
 
 const PI: f32 = 3.14159265;
@@ -271,13 +292,27 @@ fn light_scatter(origin: vec3<f32>, dir: vec3<f32>, len: f32) -> vec3<f32> {
     return vec3<f32>(1.0) - exp(-s);
 }
 
+// The fog's color looking along `dir`: with the physical sky, haze toward
+// the sun glows with its light (golden at sunset).
+fn fog_color(dir: vec3<f32>) -> vec3<f32> {
+    if lights.sky_sun.w < 0.5 {
+        return lights.fog.rgb;
+    }
+    let sun = normalize(lights.sky_sun.xyz);
+    let up = smoothstep(-0.08, 0.05, sun.y);
+    let toward = max(dot(dir, sun), 0.0);
+    let glow = (pow(toward, 5.0) * 0.35 + pow(toward, 40.0) * 0.45) * up;
+    return lights.fog.rgb + lights.sun_color.rgb * glow * (0.4 + 0.6 * (1.0 - smoothstep(0.0, 0.4, sun.y)));
+}
+
 // Distance fog, ground mist and lamp halos applied to a tonemapped color.
 fn atmosphere(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
     let eye = camera.position.xyz;
     let dist = distance(eye, world_pos);
+    let dir = (world_pos - eye) / max(dist, 1e-4);
     let fogged = 1.0 - (1.0 - fog_factor(dist)) * (1.0 - mist_factor(eye, world_pos));
-    let halo = light_scatter(eye, (world_pos - eye) / max(dist, 1e-4), dist);
-    return mix(color, lights.fog.rgb, fogged) + halo;
+    let halo = light_scatter(eye, dir, dist);
+    return mix(color, fog_color(dir), fogged) + halo;
 }
 
 fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
@@ -383,6 +418,49 @@ fn sky_bodies(dir: vec3<f32>, color: vec3<f32>, with_stars: bool) -> vec3<f32> {
     let limb = 0.6 + 0.4 * smoothstep(0.99990, 1.0, s);
     c += lights.sun_color.rgb * disc * limb * 30.0 * smoothstep(-0.02, 0.02, sun.y) * smoothstep(-0.01, 0.0, dir.y);
     return c;
+}
+
+fn cloud_density(p: vec2<f32>, octaves: i32) -> f32 {
+    var sum = 0.0;
+    var amp = 0.5;
+    var q = p;
+    for (var i = 0; i < octaves; i++) {
+        sum += noise3(vec3<f32>(q, f32(i) * 7.3)) * amp;
+        q = q * 2.03 + vec2<f32>(17.1, 9.4);
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+// A layer of clouds over the sky (HDR in, HDR out): lit by the sun from
+// above, darker where they're thick, glowing at the edges near the sun.
+fn add_clouds(dir: vec3<f32>, sky: vec3<f32>, octaves: i32, opacity: f32) -> vec3<f32> {
+    let cover = lights.sky_params.w;
+    if cover <= 0.0 || dir.y <= 0.0 {
+        return sky;
+    }
+    let sun = normalize(lights.sky_sun.xyz);
+    let t = lights.sky.z;
+    // Where the ray meets a cloud deck 1.2 km up (flat-earth approximation,
+    // bent near the horizon).
+    let p = dir.xz / (dir.y + 0.06) * 1.2 + vec2<f32>(t * 0.004, t * 0.0015);
+    let base = cloud_density(p * 0.9, octaves);
+    let d = smoothstep(1.0 - cover - 0.05, 1.0 - cover + 0.35, base);
+    if d <= 0.001 {
+        return sky;
+    }
+    // Self shadowing: how much cloud lies toward the sun.
+    let toward = cloud_density(p * 0.9 + sun.xz * 0.12, max(octaves - 2, 2));
+    let thick = smoothstep(1.0 - cover - 0.05, 1.0 - cover + 0.5, toward);
+    let day = smoothstep(-0.1, 0.06, sun.y);
+    let night = 1.0 - day;
+    let sunlit = lights.sun_color.rgb * mix(1.0, 3.2, day) * (0.12 + 0.88 * exp(-thick * 1.8)) * (0.25 + 0.75 * day);
+    let edge = pow(max(dot(dir, sun), 0.0), 8.0) * (1.0 - d) * 4.0 * day;
+    // Undersides take the sky's blue-grey, not the sun's warmth.
+    let ambient = lights.ambient_sky.rgb * (0.75 + 0.6 * day) + vec3<f32>(0.01, 0.012, 0.02) * night;
+    let lit = ambient * (1.1 - 0.35 * d) + sunlit * (0.5 + edge);
+    let horizon = smoothstep(0.0, 0.18, dir.y);
+    return mix(sky, lit * lights.sky_params.z, d * horizon * 0.96 * opacity);
 }
 
 // Physical sky radiance in a direction (HDR, before tonemapping).
@@ -515,13 +593,17 @@ fn water_slope(p: vec2<f32>, t: f32, scale: f32, footprint: f32) -> vec2<f32> {
 
 fn sky_env(dir: vec3<f32>) -> vec3<f32> {
     if lights.sky_sun.w > 0.5 {
-        return sky_bodies(dir, physical_sky(dir, 6), false);
+        // Softer, greyer clouds in reflections (a ripple-blurred mirror).
+        let c = add_clouds(dir, sky_bodies(dir, physical_sky(dir, 6), false), 3, 0.5);
+        let grey = dot(c, vec3<f32>(0.3, 0.5, 0.2));
+        return mix(vec3<f32>(grey), c, 0.7);
     }
     return sky_color(dir);
 }
 
 // Water: reflections of the sky with Fresnel, sun glints and a deep body color.
-fn shade_water(p: vec3<f32>, deep: vec3<f32>, strength: f32, scale: f32, footprint: f32) -> vec3<f32> {
+// rgb = color, a = how much of it is reflection (for screen-space reflections).
+fn shade_water(p: vec3<f32>, deep: vec3<f32>, strength: f32, scale: f32, footprint: f32) -> vec4<f32> {
     let t = lights.sky.z;
     let slope = water_slope(p.xz, t, max(scale, 0.05), footprint) * strength;
     let n = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
@@ -539,7 +621,7 @@ fn shade_water(p: vec3<f32>, deep: vec3<f32>, strength: f32, scale: f32, footpri
     let body = deep * (hemi * 1.4 + lights.sun_color.rgb * (max(l.y, 0.0) * 0.18 + sss) * shadow);
     let spec = brdf(n, v, l, vec3<f32>(0.0), 0.06, 0.0) * lights.sun_color.rgb * shadow;
     let ldr_reflection = select(reflection, aces(reflection), lights.sky_sun.w > 0.5);
-    return aces(body * (1.0 - fresnel) + spec) + ldr_reflection * fresnel;
+    return vec4<f32>(aces(body * (1.0 - fresnel) + spec) + ldr_reflection * fresnel, fresnel);
 }
 
 // Auras: seen through walls, a faint fill with a bright glowing silhouette.
@@ -612,7 +694,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
     var n = normalize(in.normal);
     if kind > 6.5 {
-        return vec4<f32>(atmosphere(shade_water(in.world_pos, albedo, in.detail.y, in.detail.z, footprint), in.world_pos), 1.0);
+        let w = shade_water(in.world_pos, albedo, in.detail.y, in.detail.z, footprint);
+        // With screen-space reflections on, alpha tells the post pass how
+        // reflective this pixel is (1 - reflectivity; everything else is 1).
+        let a = select(1.0, 1.0 - clamp(w.a, 0.02, 0.98), lights.counts.w > 0u);
+        return vec4<f32>(atmosphere(w.rgb, in.world_pos), a);
     }
     if kind > 0.5 && in.detail.y > 0.0 {
         let r1 = cross(dpy, n);
@@ -652,7 +738,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let f_amb = fresnel_schlick_roughness(n_dot_v, f0, roughness);
     let hemi = mix(lights.ambient_ground.rgb, lights.ambient_sky.rgb, n.y * 0.5 + 0.5);
     let r = reflect(-v, n);
-    let env = mix(sky_color(r), hemi, roughness * roughness);
+    // Smooth surfaces mirror the real sky and clouds; rough ones a gradient.
+    var sky_r = sky_color(r);
+    if lights.sky_sun.w > 0.5 && roughness < 0.55 {
+        sky_r = mix(sky_env(r), sky_r, smoothstep(0.25, 0.55, roughness));
+    }
+    let env = mix(sky_r, hemi, roughness * roughness);
     let kd = (vec3<f32>(1.0) - f_amb) * (1.0 - metallic);
     color += kd * hemi * albedo * lights.ambient_sky.w + f_amb * env;
     color += albedo * in.material.z;
@@ -682,11 +773,12 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let far = camera.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
     let dir = normalize(far.xyz / far.w - camera.position.xyz);
     if lights.sky_sun.w > 0.5 {
-        var c = aces(sky_bodies(dir, physical_sky(dir, 12), true));
+        var c = aces(add_clouds(dir, sky_bodies(dir, physical_sky(dir, 12), true), 5, 1.0));
         let haze_p = pow(1.0 - abs(dir.y), 6.0) * min(lights.fog.w * 40.0, 1.0);
-        c = mix(c, lights.fog.rgb, haze_p);
+        let fc = fog_color(dir);
+        c = mix(c, fc, haze_p);
         let far_p = camera.position.xyz + dir * 90.0;
-        c = mix(c, lights.fog.rgb, mist_factor(camera.position.xyz, far_p));
+        c = mix(c, fc, mist_factor(camera.position.xyz, far_p));
         c += light_scatter(camera.position.xyz, dir, 90.0);
         return vec4<f32>(c, 1.0);
     }

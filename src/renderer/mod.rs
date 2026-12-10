@@ -93,6 +93,9 @@ pub struct PostSettings {
     pub dof_range: f32,
     /// Chromatic aberration toward the screen edges, 0..1 (0 = off).
     pub chromatic: f32,
+    /// Screen-space reflections on water ([`crate::components::Material::water`]):
+    /// the shore, trees and buildings mirrored in it, 0..1 (0 = sky only).
+    pub reflections: f32,
 }
 
 impl Default for PostSettings {
@@ -120,6 +123,7 @@ impl Default for PostSettings {
             dof_focus: 0.0,
             dof_range: 12.0,
             chromatic: 0.0,
+            reflections: 0.0,
         }
     }
 }
@@ -137,6 +141,7 @@ impl PostSettings {
             || self.sun_shafts > 0.0
             || self.dof > 0.0
             || self.chromatic > 0.0
+            || self.reflections > 0.0
             || self.exposure != 1.0
             || self.contrast != 1.0
             || self.saturation != 1.0
@@ -200,6 +205,7 @@ struct InstanceRaw {
     material: [f32; 4],
     extra: [f32; 4],
     detail: [f32; 4],
+    wind: [f32; 4],
 }
 
 #[repr(C)]
@@ -477,7 +483,7 @@ impl Renderer {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(64),
+                    min_binding_size: wgpu::BufferSize::new(80),
                 },
                 count: None,
             }],
@@ -500,7 +506,7 @@ impl Renderer {
             layout: &shadow_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 6,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &cascade_buffer, offset: 0, size: wgpu::BufferSize::new(64) }),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &cascade_buffer, offset: 0, size: wgpu::BufferSize::new(80) }),
             }],
         });
 
@@ -508,7 +514,7 @@ impl Renderer {
         let instance_attrs = wgpu::vertex_attr_array![
             3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
             7 => Float32x3, 8 => Float32x3, 9 => Float32x3,
-            10 => Float32x4, 11 => Float32x4, 12 => Float32x4, 14 => Float32x4
+            10 => Float32x4, 11 => Float32x4, 12 => Float32x4, 14 => Float32x4, 15 => Float32x4
         ];
         let buffers = [
             wgpu::VertexBufferLayout {
@@ -1271,6 +1277,7 @@ impl Renderer {
                         m.detail_scale.max(1e-3),
                         (m.texture_mapping == TextureMapping::Triplanar && m.texture.is_some()) as u32 as f32,
                     ],
+                    wind: [m.wind.max(0.0), 0.0, 0.0, 0.0],
                 },
             ));
         }
@@ -1347,6 +1354,7 @@ impl Renderer {
             cascades[i] = m.to_cols_array_2d();
             let at = i * CASCADE_STRIDE as usize;
             cascade_data[at..at + 64].copy_from_slice(bytemuck::cast_slice(&m.to_cols_array()));
+            cascade_data[at + 64..at + 68].copy_from_slice(&self.start.elapsed().as_secs_f32().to_ne_bytes());
         }
         self.queue.write_buffer(&self.cascade_buffer, 0, &cascade_data);
         let lights = LightsUniform {
@@ -1375,8 +1383,8 @@ impl Renderer {
                 Some(p) => p.sun.normalize_or(Vec3::Y).extend(1.0).into(),
                 None => [0.0, 1.0, 0.0, 0.0],
             },
-            sky_params: lighting.physical_sky.map_or([0.0; 4], |p| [p.haze.clamp(0.0, 1.0), p.stars.max(0.0), p.brightness.max(0.0), 0.0]),
-            counts: [count as u32, lighting.soft_shadows as u32, cascade_count as u32, 0],
+            sky_params: lighting.physical_sky.map_or([0.0; 4], |p| [p.haze.clamp(0.0, 1.0), p.stars.max(0.0), p.brightness.max(0.0), p.clouds.clamp(0.0, 1.0)]),
+            counts: [count as u32, lighting.soft_shadows as u32, cascade_count as u32, (self.post.is_active() && self.post.reflections > 0.0) as u32],
             points,
         };
         self.queue.write_buffer(&self.lights_buffer, 0, bytemuck::bytes_of(&lights));
@@ -1482,7 +1490,7 @@ impl Renderer {
                 p.dof_focus,
                 p.dof_range.max(0.05),
                 p.chromatic.clamp(0.0, 1.0),
-                0.0,
+                p.reflections.clamp(0.0, 1.0),
                 0.0,
                 0.0,
                 0.0,
@@ -1516,7 +1524,7 @@ impl Renderer {
                     // Kept for the ambient occlusion in the post pass.
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: if post && (self.post.ao > 0.0 || self.post.sun_shafts > 0.0 || self.post.dof > 0.0) { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                        store: if post && (self.post.ao > 0.0 || self.post.sun_shafts > 0.0 || self.post.dof > 0.0 || self.post.reflections > 0.0) { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
                     }),
                     stencil_ops: None,
                 }),

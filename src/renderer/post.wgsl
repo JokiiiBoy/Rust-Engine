@@ -17,7 +17,7 @@ struct Post {
     shafts: vec4<f32>,      // xy = sun on screen (uv), z = strength, w = visibility
     shaft_color: vec4<f32>, // rgb
     dof: vec4<f32>,         // x = max blur (fraction of height), y = focus distance (<= 0: auto), z = range, w = chromatic aberration
-    spare: vec4<f32>,
+    spare: vec4<f32>,       // x = water reflections
 };
 
 @group(0) @binding(0) var<uniform> post: Post;
@@ -241,11 +241,102 @@ fn sun_shafts(uv: vec2<f32>) -> vec3<f32> {
     return post.shaft_color.rgb * sum / f32(n) * post.shafts.z * post.shafts.w * 2.2;
 }
 
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2<f32>(1.0, 0.0)), u.x), mix(hash(i + vec2<f32>(0.0, 1.0)), hash(i + vec2<f32>(1.0, 1.0)), u.x), u.y);
+}
+
+fn project(q: vec3<f32>) -> vec3<f32> {
+    let clip = post.view_proj * vec4<f32>(q, 1.0);
+    if clip.w <= 0.0 {
+        return vec3<f32>(-1.0, -1.0, -1.0);
+    }
+    return vec3<f32>(clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5, clip.w);
+}
+
+// True when the scene at q's screen position is in front of q (the ray has
+// gone behind something), within `thickness` meters.
+fn ray_hit(q: vec3<f32>, thickness: f32) -> bool {
+    let s = project(q);
+    if s.z < 0.0 || any(s.xy < vec2<f32>(0.0)) || any(s.xy > vec2<f32>(1.0)) {
+        return false;
+    }
+    let d = depth_at(s.xy);
+    if d >= 1.0 {
+        return false;
+    }
+    let eye = post.eye.xyz;
+    let behind = distance(eye, q) - distance(eye, world_at(s.xy, d));
+    return behind > 0.0 && behind < thickness;
+}
+
+// Screen-space reflections for water pixels (marked by the main pass in the
+// scene's alpha): march the mirrored view ray through the depth buffer and
+// mix in what it hits.
+fn water_reflections(uv: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
+    let refl = 1.0 - textureSampleLevel(scene, scene_sampler, uv, 0.0).a;
+    if refl < 0.004 {
+        return base;
+    }
+    let d = depth_at(uv);
+    if d >= 1.0 {
+        return base;
+    }
+    let eye = post.eye.xyz;
+    let p = world_at(uv, d);
+    let v = normalize(p - eye);
+    // Ripples bend the reflection a little.
+    let t = post.bloom.w;
+    let wob = vec2<f32>(vnoise(p.xz * 1.9 + vec2<f32>(t * 0.7, t * 0.3)), vnoise(p.xz * 1.9 - vec2<f32>(t * 0.4, t * 0.6) + 31.7)) - 0.5;
+    let n = normalize(vec3<f32>(wob.x * 0.07, 1.0, wob.y * 0.07));
+    let r = reflect(v, n);
+    if r.y <= 0.0 {
+        return base;
+    }
+    var dist = 0.15;
+    var prev = 0.0;
+    let steps = 72;
+    for (var i = 0; i < steps; i++) {
+        let q = p + r * dist;
+        let s = project(q);
+        if s.z < 0.0 || any(s.xy < vec2<f32>(0.0)) || any(s.xy > vec2<f32>(1.0)) {
+            break;
+        }
+        let thickness = 0.4 + dist * 0.07;
+        if ray_hit(q, thickness) {
+            // Narrow it down between the last miss and this hit.
+            var lo = prev;
+            var hi = dist;
+            for (var k = 0; k < 6; k++) {
+                let mid = (lo + hi) * 0.5;
+                if ray_hit(p + r * mid, thickness) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let hit = project(p + r * hi).xy;
+            let col = textureSampleLevel(scene, linear_sampler, hit, 0.0).rgb;
+            let e = min(min(hit.x, 1.0 - hit.x), min(hit.y, 1.0 - hit.y));
+            let fade = smoothstep(0.0, 0.07, e) * (1.0 - smoothstep(0.65, 1.0, f32(i) / f32(steps)));
+            return mix(base, col, refl * fade * post.spare.x);
+        }
+        prev = dist;
+        dist = dist * 1.085 + 0.05;
+    }
+    return base;
+}
+
 @fragment
 fn fs_post(in: Out) -> @location(0) vec4<f32> {
     var lin = fetch(in.uv);
     if post.dof.x > 0.0 {
         lin = depth_of_field(in.uv);
+    }
+    if post.spare.x > 0.0 {
+        lin = water_reflections(in.uv, lin);
     }
     if post.ao.x > 0.0 {
         lin = lin * ambient_occlusion(in.uv);

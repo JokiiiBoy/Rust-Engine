@@ -130,16 +130,117 @@ fn boulder(seed: u32) -> Mesh {
     s.mesh(0.08)
 }
 
-fn pine() -> Mesh {
+/// A sculpted pine: a tapering trunk and drooping, shaggy tiers of needles.
+fn sculpted_pine(seed: u32) -> Mesh {
+    let mut s = Sculpt::new();
+    let bark = srgb(0.30, 0.21, 0.14);
+    let h = 7.0 + hash(seed) * 3.0;
+    s.add(Shape::capsule(Vec3::ZERO, Vec3::new(0.0, h, 0.0), 0.28, 0.06), bark).noise(0.03, 4.0);
+    let tiers = 6;
+    for k in 0..tiers {
+        let f = k as f32 / (tiers - 1) as f32;
+        let y = 1.6 + f * (h - 2.4);
+        let r = 2.3 * (1.0 - f * 0.78) * (0.9 + hash(seed * 7 + k) * 0.2);
+        let dark = srgb(0.10, 0.22, 0.12);
+        let light = srgb(0.20, 0.36, 0.17);
+        // A cone with a sagging skirt, lumpy like clumps of needles.
+        s.add(Shape::cylinder(1.5 + r * 0.25, r, 0.1, 0.12), dark.lerp(light, f * 0.6)).at(Vec3::new(0.0, y + 0.7, 0.0)).blend(0.25).noise(0.22 * r.sqrt() * 0.6, 2.2);
+        // Sunlit tips on the upper side.
+        s.paint(Shape::cylinder(0.6, r * 0.9, 0.05, 0.1), light).at(Vec3::new(0.0, y + 0.9, 0.0)).noise(0.2, 3.0);
+    }
+    s.mesh(0.13)
+}
+
+/// A broadleaf tree: a forked trunk under a lumpy, clumped crown.
+fn broadleaf(seed: u32) -> Mesh {
+    let mut s = Sculpt::new();
+    let bark = srgb(0.36, 0.3, 0.24);
+    let h = 3.2 + hash(seed) * 1.2;
+    s.add(Shape::capsule(Vec3::ZERO, Vec3::new(0.0, h, 0.0), 0.32, 0.18), bark).noise(0.04, 3.0);
+    for k in 0..3 {
+        let a = k as f32 * 2.1 + hash(seed + k) * 0.8;
+        let tip = Vec3::new(a.cos() * 1.4, h + 1.3, a.sin() * 1.4);
+        s.add(Shape::capsule(Vec3::new(0.0, h - 0.4, 0.0), tip, 0.16, 0.07), bark).blend(0.15);
+    }
+    let leaf = srgb(0.24, 0.4, 0.14);
+    let leaf_light = srgb(0.42, 0.55, 0.2);
+    for k in 0..9 {
+        let a = k as f32 * 2.4 + hash(seed * 3 + k);
+        let r = if k == 0 { 0.0 } else { 1.3 + hash(seed + k * 5) * 0.7 };
+        let c = Vec3::new(a.cos() * r, h + 1.6 + hash(seed + k * 11) * 1.4 - r * 0.25, a.sin() * r);
+        let size = 1.5 + hash(seed + k * 13) * 0.6;
+        s.add(Shape::sphere(size), leaf.lerp(leaf_light, hash(k + seed * 17) * 0.6)).at(c).blend(0.6).noise(0.38, 2.1);
+    }
+    // Shade in the hollows underneath.
+    s.paint(Shape::ellipsoid(Vec3::new(4.5, 1.2, 4.5)), srgb(0.13, 0.24, 0.08)).at(Vec3::new(0.0, h + 0.6, 0.0)).noise(0.4, 1.5);
+    s.paint(Shape::ellipsoid(Vec3::new(4.0, 1.6, 4.0)), leaf_light).at(Vec3::new(0.0, h + 3.4, 0.0)).noise(0.3, 2.0);
+    s.mesh(0.14)
+}
+
+/// A clump of grass blades, each bent and tapering, drawn from both sides.
+fn grass_clump(seed: u32, blades: u32, height: f32, base: Vec4, tip: Vec4) -> Mesh {
     let mut m = Mesh::default();
-    let trunk = Mesh::cylinder(10);
-    m.append(&trunk, Mat4::from_scale_rotation_translation(Vec3::new(0.32, 2.4, 0.32), Quat::IDENTITY, Vec3::new(0.0, 1.2, 0.0)), srgb(0.32, 0.22, 0.14));
-    for (i, (y, r, h)) in [(1.6f32, 2.0f32, 2.6f32), (3.0, 1.6, 2.4), (4.3, 1.15, 2.1), (5.4, 0.7, 1.7)].iter().enumerate() {
-        let cone = Mesh::frustum(14, 1.0, 0.04);
-        let shade = 0.85 + 0.05 * i as f32;
-        m.append(&cone, Mat4::from_scale_rotation_translation(Vec3::new(*r, *h, *r), Quat::from_rotation_y(i as f32), Vec3::new(0.0, *y + h * 0.5, 0.0)), srgb(0.13 * shade, 0.28 * shade, 0.16 * shade));
+    for b in 0..blades {
+        let a = hash(seed * 31 + b) * std::f32::consts::TAU;
+        let lean = 0.15 + hash(seed * 17 + b) * 0.35;
+        let h = height * (0.6 + hash(seed * 13 + b) * 0.6);
+        let w = 0.035 + hash(seed * 7 + b) * 0.02;
+        let root = Vec3::new(a.cos(), 0.0, a.sin()) * hash(seed * 5 + b) * 0.12;
+        let out = Vec3::new(a.cos(), 0.0, a.sin());
+        let side = Vec3::new(-a.sin(), 0.0, a.cos());
+        let segs = 3;
+        let start = m.vertices.len() as u32;
+        for k in 0..=segs {
+            let f = k as f32 / segs as f32;
+            let p = root + Vec3::Y * h * f + out * lean * h * f * f;
+            let half = w * (1.0 - f * 0.92);
+            let n = (Vec3::Y * 2.5 + out * 0.3).normalize();
+            let c = base.lerp(tip, f);
+            m.vertices.push(Vertex::new(p - side * half, n, Vec2::new(0.0, f)).with_color(c));
+            m.vertices.push(Vertex::new(p + side * half, n, Vec2::new(1.0, f)).with_color(c));
+        }
+        for k in 0..segs {
+            let i = start + k * 2;
+            // Both windings, so the blade shows from either side.
+            m.indices.extend_from_slice(&[i, i + 2, i + 1, i + 1, i + 2, i + 3]);
+            m.indices.extend_from_slice(&[i, i + 1, i + 2, i + 1, i + 3, i + 2]);
+        }
     }
     m
+}
+
+/// Grass with a few flowers on stems.
+fn flower_clump(seed: u32, petal: Vec4) -> Mesh {
+    let mut m = grass_clump(seed, 5, 0.35, srgb(0.14, 0.24, 0.08), srgb(0.4, 0.52, 0.2));
+    let head = Mesh::sphere(8, 6);
+    for k in 0..4 {
+        let a = hash(seed * 3 + k) * std::f32::consts::TAU;
+        let r = 0.05 + hash(seed * 9 + k) * 0.12;
+        let h = 0.3 + hash(seed * 11 + k) * 0.25;
+        let at = Vec3::new(a.cos() * r, h, a.sin() * r);
+        m.add_box(at * Vec3::new(1.0, 0.5, 1.0), Vec3::new(0.012, h, 0.012), Quat::IDENTITY, srgb(0.2, 0.35, 0.12));
+        m.append(&head, Mat4::from_scale_rotation_translation(Vec3::new(0.07, 0.04, 0.07), Quat::IDENTITY, at), petal);
+        m.append(&head, Mat4::from_scale_rotation_translation(Vec3::splat(0.03), Quat::IDENTITY, at + Vec3::Y * 0.015), srgb(0.95, 0.8, 0.2));
+    }
+    m
+}
+
+/// A gentle grey grain multiplied over the terrain colors.
+fn ground_texture() -> Vec<u8> {
+    let n = 256;
+    let mut px = Vec::with_capacity(n * n * 4);
+    for y in 0..n {
+        for x in 0..n {
+            // Tileable: sample a torus in 4D-ish by wrapping the coordinates.
+            let (u, v) = (x as f32 / n as f32 * std::f32::consts::TAU, y as f32 / n as f32 * std::f32::consts::TAU);
+            let p = Vec3::new(u.cos() * 2.0, u.sin() * 2.0 + v.cos() * 2.0, v.sin() * 2.0);
+            let g = fbm(p * 1.3) * 0.5 + fbm(p * 6.0) * 0.35 + fbm(p * 20.0) * 0.15;
+            let value = (0.92 + g * 0.16).clamp(0.0, 1.0);
+            let b = (value * 255.0) as u8;
+            px.extend_from_slice(&[b, b, b, 255]);
+        }
+    }
+    px
 }
 
 fn lantern() -> Mesh {
@@ -174,7 +275,12 @@ struct Scene {
 
 fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     let terrain = renderer.add_mesh(&terrain_mesh());
-    world.spawn((Transform::default(), MeshRenderer::new(terrain, Material::color(1.0, 1.0, 1.0).with_roughness(0.9).with_detail(Detail::Noise, 0.35, 1.6))));
+    let grain = renderer.add_texture(&ground_texture(), 256, 256);
+    let mut ground_mat = Material::color(1.0, 1.0, 1.0).with_roughness(0.92).with_detail(Detail::Noise, 0.35, 1.6);
+    if let Some(t) = grain {
+        ground_mat = ground_mat.with_world_texture(t, 5.0);
+    }
+    world.spawn((Transform::default(), MeshRenderer::new(terrain, ground_mat)));
 
     let plane = renderer.add_mesh(&Mesh::plane(1.0));
     let water = world.spawn((
@@ -234,8 +340,9 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
         MeshRenderer::new(torus, Material::color(1.0, 0.75, 0.3).with_metallic(1.0).with_roughness(0.18)),
     ));
 
-    // Pines and boulders.
-    let pine_mesh = renderer.add_mesh(&pine());
+    // Pines, broadleaf trees and boulders.
+    let pines: Vec<MeshHandle> = (0..3).map(|i| renderer.add_mesh(&sculpted_pine(i + 1))).collect();
+    let leafy: Vec<MeshHandle> = (0..2).map(|i| renderer.add_mesh(&broadleaf(i + 7))).collect();
     let boulders: Vec<MeshHandle> = (0..3).map(|i| renderer.add_mesh(&boulder(i))).collect();
     let mut placed = 0;
     for i in 0..1600u32 {
@@ -257,11 +364,54 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
         }
         placed += 1;
         let s = 0.7 + hash(i + 999) * 0.7;
-        if hash(i + 31) < 0.82 {
-            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.1, z)).with_rotation(Quat::from_rotation_y(hash(i) * 6.3)).with_uniform_scale(s), MeshRenderer::new(pine_mesh, Material::color(1.0, 1.0, 1.0).with_roughness(0.8).with_detail(Detail::Fur, 0.4, 4.0))));
+        let pick = hash(i + 31);
+        if pick < 0.62 {
+            let mesh = pines[(i % 3) as usize];
+            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.1, z)).with_rotation(Quat::from_rotation_y(hash(i) * 6.3)).with_uniform_scale(s), MeshRenderer::new(mesh, Material::color(1.0, 1.0, 1.0).with_roughness(0.85).with_detail(Detail::Fur, 0.5, 5.0).with_wind(0.05))));
+        } else if pick < 0.84 && y < 12.0 {
+            let mesh = leafy[(i % 2) as usize];
+            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.1, z)).with_rotation(Quat::from_rotation_y(hash(i) * 6.3)).with_uniform_scale(s * 0.95), MeshRenderer::new(mesh, Material::color(1.0, 1.0, 1.0).with_roughness(0.9).with_detail(Detail::Noise, 1.0, 7.0).with_wind(0.07))));
         } else {
             let b = boulders[(i % 3) as usize];
             world.spawn((Transform::from_translation(Vec3::new(x, y - 0.3, z)).with_rotation(Quat::from_rotation_y(hash(i) * 6.3)).with_uniform_scale(s * 1.3), MeshRenderer::new(b, Material::color(1.0, 1.0, 1.0).with_roughness(0.9).with_detail(Detail::Noise, 0.6, 2.5))));
+        }
+    }
+
+    // Meadows: grass, wild flowers, and reeds along the shore.
+    let grass: Vec<MeshHandle> = (0..4)
+        .map(|i| {
+            let tip = srgb(0.42, 0.55, 0.2).lerp(srgb(0.55, 0.58, 0.26), hash(i + 300));
+            renderer.add_mesh(&grass_clump(i + 40, 9, 0.55, srgb(0.12, 0.2, 0.06), tip))
+        })
+        .collect();
+    let flowers: Vec<MeshHandle> = [srgb(0.95, 0.95, 0.9), srgb(0.6, 0.35, 0.85), srgb(0.95, 0.75, 0.15), srgb(0.85, 0.25, 0.3)]
+        .iter()
+        .enumerate()
+        .map(|(i, c)| renderer.add_mesh(&flower_clump(i as u32 + 60, *c)))
+        .collect();
+    let reeds: Vec<MeshHandle> = (0..2).map(|i| renderer.add_mesh(&grass_clump(i + 80, 12, 1.6, srgb(0.2, 0.25, 0.1), srgb(0.62, 0.58, 0.34)))).collect();
+    let plant = Material::color(1.0, 1.0, 1.0).with_roughness(1.0);
+    let (mut n_grass, mut n_reeds) = (0, 0);
+    for i in 0..60000u32 {
+        let x = (hash(i * 3 + 7) - 0.5) * 150.0;
+        let z = (hash(i * 3 + 8) - 0.5) * 150.0;
+        let y = height(x, z);
+        let slope = (height(x + 0.5, z) - height(x - 0.5, z)).abs() + (height(x, z + 0.5) - height(x, z - 0.5)).abs();
+        let rot = Quat::from_rotation_y(hash(i * 3 + 9) * 6.3);
+        let scale = 0.75 + hash(i + 77) * 0.6;
+        let near_gallery = Vec2::new(x - gallery.x, z - gallery.z).length() < 7.0;
+        if (WATER_LEVEL - 0.25..WATER_LEVEL + 0.45).contains(&y) && slope < 0.9 && n_reeds < 700 && hash(i + 5) < 0.5 {
+            n_reeds += 1;
+            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.05, z)).with_rotation(rot).with_uniform_scale(scale), MeshRenderer::new(reeds[(i % 2) as usize], plant.with_wind(0.5)).without_shadows()));
+        } else if (WATER_LEVEL + 0.7..14.0).contains(&y) && slope < 0.55 && !near_gallery && n_grass < 11000 {
+            // Denser near the lake and ruins, where the camera usually is.
+            let d = Vec2::new(x + 4.0, z + 6.0).length();
+            if hash(i + 11) > (1.4 - d / 60.0).clamp(0.2, 1.0) {
+                continue;
+            }
+            n_grass += 1;
+            let mesh = if hash(i + 19) < 0.07 { flowers[(i % 4) as usize] } else { grass[(i % 4) as usize] };
+            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.03, z)).with_rotation(rot).with_uniform_scale(scale), MeshRenderer::new(mesh, plant.with_wind(1.2)).without_shadows()));
         }
     }
 
@@ -338,11 +488,13 @@ struct Effects {
     bloom: bool,
     waves: bool,
     mist: bool,
+    reflections: bool,
+    clouds: bool,
 }
 
 impl Default for Effects {
     fn default() -> Self {
-        Self { cascades: true, physical_sky: true, shafts: true, dof: false, ao: true, bloom: true, waves: true, mist: true }
+        Self { cascades: true, physical_sky: true, shafts: true, dof: false, ao: true, bloom: true, waves: true, mist: true, reflections: true, clouds: true }
     }
 }
 
@@ -354,6 +506,9 @@ fn apply(fx: &Effects, hours: f32, lighting: &mut Lighting, post: &mut PostSetti
         l.shadow_extent = 40.0;
     }
     let night = darkness(&l);
+    if let Some(sky) = l.physical_sky.as_mut() {
+        sky.clouds = if fx.clouds { 0.42 } else { 0.0 };
+    }
     if !fx.physical_sky {
         l.physical_sky = None;
     }
@@ -373,6 +528,7 @@ fn apply(fx: &Effects, hours: f32, lighting: &mut Lighting, post: &mut PostSetti
         ao_radius: 0.8,
         ao_distance: 60.0,
         sun_shafts: if fx.shafts { 1.0 } else { 0.0 },
+        reflections: if fx.reflections { 0.9 } else { 0.0 },
         dof: if fx.dof { 0.007 } else { 0.0 },
         dof_focus: 0.0,
         dof_range: 14.0,
@@ -446,7 +602,7 @@ impl Game for Demo {
         if input.key_pressed(KeyCode::KeyH) {
             self.show_panel = !self.show_panel;
         }
-        let toggles: [(KeyCode, &mut bool); 8] = [
+        let toggles: [(KeyCode, &mut bool); 10] = [
             (KeyCode::Digit1, &mut self.fx.cascades),
             (KeyCode::Digit2, &mut self.fx.physical_sky),
             (KeyCode::Digit3, &mut self.fx.shafts),
@@ -455,6 +611,8 @@ impl Game for Demo {
             (KeyCode::Digit6, &mut self.fx.bloom),
             (KeyCode::Digit7, &mut self.fx.waves),
             (KeyCode::Digit8, &mut self.fx.mist),
+            (KeyCode::Digit9, &mut self.fx.reflections),
+            (KeyCode::Digit0, &mut self.fx.clouds),
         ];
         for (key, flag) in toggles {
             if input.key_pressed(key) {
@@ -492,8 +650,8 @@ impl Game for Demo {
 
 fn draw_panel(ui: &mut Ui, d: &Demo) {
     let (x, y) = (16.0, 16.0);
-    ui.rect(x, y, 350.0, 268.0, [0.02, 0.03, 0.05, 0.62]);
-    ui.rect(x, y, 3.0, 268.0, [1.0, 0.72, 0.35, 1.0]);
+    ui.rect(x, y, 350.0, 308.0, [0.02, 0.03, 0.05, 0.62]);
+    ui.rect(x, y, 3.0, 308.0, [1.0, 0.72, 0.35, 1.0]);
     let h = d.hours.floor();
     let m = ((d.hours - h) * 60.0).floor();
     ui.text_shadow(x + 14.0, y + 12.0, 16.0, [1.0, 0.92, 0.8, 1.0], "LAKESIDE RUINS");
@@ -507,6 +665,8 @@ fn draw_panel(ui: &mut Ui, d: &Demo) {
         ("6", "Bloom", d.fx.bloom),
         ("7", "Water waves", d.fx.waves),
         ("8", "Fog and mist", d.fx.mist),
+        ("9", "Water reflections", d.fx.reflections),
+        ("0", "Clouds", d.fx.clouds),
     ];
     for (i, (key, name, on)) in items.iter().enumerate() {
         let ty = y + 62.0 + i as f32 * 20.0;
@@ -516,8 +676,8 @@ fn draw_panel(ui: &mut Ui, d: &Demo) {
         ui.text(x + 290.0, ty, 12.0, c, if *on { "ON" } else { "off" });
     }
     let help = if d.touring { "C: fly yourself  [ ]: time  T: pause" } else { "RMB look, WASD fly  C: tour  [ ]: time" };
-    ui.text(x + 14.0, y + 232.0, 10.0, [0.6, 0.65, 0.75, 1.0], help);
-    ui.text(x + 14.0, y + 248.0, 10.0, [0.6, 0.65, 0.75, 1.0], "H: hide panel   Esc: quit");
+    ui.text(x + 14.0, y + 272.0, 10.0, [0.6, 0.65, 0.75, 1.0], help);
+    ui.text(x + 14.0, y + 288.0, 10.0, [0.6, 0.65, 0.75, 1.0], "H: hide panel   Esc: quit");
 }
 
 fn config() -> RendererConfig {
@@ -530,7 +690,24 @@ fn screenshot(args: &[String]) -> anyhow::Result<()> {
     let hours: f32 = arg("--time").and_then(|s| s.parse().ok()).unwrap_or(17.6);
     let view: usize = arg("--view").and_then(|s| s.parse().ok()).unwrap_or(0).min(VIEWS.len() - 1);
     let (w, h) = arg("--size").and_then(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))).unwrap_or((1600u32, 900u32));
-    let fx = Effects { dof: args.iter().any(|a| a == "--dof"), ..Default::default() };
+    let mut fx = Effects { dof: args.iter().any(|a| a == "--dof"), ..Default::default() };
+    // --off 39: switch effects off by their key number.
+    for c in arg("--off").unwrap_or_default().chars() {
+        let flag = match c {
+            '1' => &mut fx.cascades,
+            '2' => &mut fx.physical_sky,
+            '3' => &mut fx.shafts,
+            '4' => &mut fx.dof,
+            '5' => &mut fx.ao,
+            '6' => &mut fx.bloom,
+            '7' => &mut fx.waves,
+            '8' => &mut fx.mist,
+            '9' => &mut fx.reflections,
+            '0' => &mut fx.clouds,
+            _ => continue,
+        };
+        *flag = false;
+    }
 
     let mut renderer = Renderer::new_headless_with_config(w, h, config())?;
     let mut world = World::new();

@@ -70,6 +70,10 @@ pub struct Material {
     /// Pattern cells per meter (mesh units; world units for world-mapped
     /// textures).
     pub detail_scale: f32,
+    /// Sway in the wind (0 = still): roughly meters of lean at 2 m above the
+    /// mesh origin, growing with the square of height. ~1 for grass, ~0.05
+    /// for trees.
+    pub wind: f32,
 }
 
 impl Default for Material {
@@ -84,6 +88,7 @@ impl Default for Material {
             detail: Detail::None,
             detail_strength: 0.0,
             detail_scale: 1.0,
+            wind: 0.0,
         }
     }
 }
@@ -141,6 +146,11 @@ impl Material {
         self.detail_scale = scale;
         self
     }
+    /// Sway in the wind (see [`Material::wind`]).
+    pub fn with_wind(mut self, strength: f32) -> Self {
+        self.wind = strength;
+        self
+    }
     pub fn unlit(mut self) -> Self {
         self.unlit = true;
         self
@@ -166,11 +176,14 @@ pub struct PhysicalSky {
     pub stars: f32,
     /// Overall sky brightness.
     pub brightness: f32,
+    /// Cloud cover, 0 (clear) to 1 (overcast): a drifting layer lit by the
+    /// sun, with glowing edges near it.
+    pub clouds: f32,
 }
 
 impl Default for PhysicalSky {
     fn default() -> Self {
-        Self { sun: Vec3::new(0.3, 0.6, 0.3).normalize(), haze: 0.3, stars: 1.0, brightness: 1.0 }
+        Self { sun: Vec3::new(0.3, 0.6, 0.3).normalize(), haze: 0.3, stars: 1.0, brightness: 1.0, clouds: 0.0 }
     }
 }
 
