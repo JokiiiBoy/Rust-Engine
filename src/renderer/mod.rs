@@ -239,9 +239,13 @@ struct LightsUniform {
     atmos: [f32; 4],
     sky_sun: [f32; 4],
     sky_params: [f32; 4],
+    air: [f32; 4],
     counts: [u32; 4],
     points: [PointLightRaw; MAX_POINT_LIGHTS],
 }
+
+/// Draw batch key: (aura, casts no shadow, alpha cutout, mesh).
+type BatchKey = (bool, bool, bool, MeshHandle);
 
 /// Per-frame statistics.
 #[derive(Debug, Clone, Copy, Default)]
@@ -268,6 +272,7 @@ pub struct Renderer {
     shadow_bind_group: wgpu::BindGroup,
     main_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
+    shadow_cutout_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     aura_pipeline: wgpu::RenderPipeline,
     shadow_layers: Vec<wgpu::TextureView>,
@@ -278,7 +283,7 @@ pub struct Renderer {
 
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
-    scratch: Vec<((bool, bool, MeshHandle), InstanceRaw)>,
+    scratch: Vec<(BatchKey, InstanceRaw)>,
 
     ui_pipeline: wgpu::RenderPipeline,
     ui_bind_group: wgpu::BindGroup,
@@ -473,20 +478,39 @@ impl Renderer {
             mipmap_filter: filter,
             ..Default::default()
         });
-        // The shadow pass only reads its cascade's matrix; the shadow map
-        // itself is its render target, so it must not be bound.
+        // The shadow pass reads its cascade's matrix and the material
+        // textures (for cut-out foliage); the shadow map itself is its render
+        // target, so it must not be bound.
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(80),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(80),
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
 
         let main_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -504,10 +528,14 @@ impl Renderer {
         let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow bind group"),
             layout: &shadow_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &cascade_buffer, offset: 0, size: wgpu::BufferSize::new(80) }),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &cascade_buffer, offset: 0, size: wgpu::BufferSize::new(80) }),
+                },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&texture_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&texture_sampler) },
+            ],
         });
 
         let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 13 => Float32x4];
@@ -594,6 +622,35 @@ impl Renderer {
             }),
             multisample: Default::default(),
             fragment: None,
+            multiview: None,
+            cache: None,
+        });
+
+        // Cut-out foliage casts shadows through its texture's alpha.
+        let shadow_cutout_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow cutout pipeline"),
+            layout: Some(&shadow_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_shadow_cutout"),
+                buffers: &buffers,
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_shadow_cutout"),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
             multiview: None,
             cache: None,
         });
@@ -903,6 +960,7 @@ impl Renderer {
             shadow_bind_group,
             main_pipeline,
             shadow_pipeline,
+            shadow_cutout_pipeline,
             sky_pipeline,
             aura_pipeline,
             shadow_layers,
@@ -1255,8 +1313,9 @@ impl Renderer {
                 continue;
             }
             let m = &r.material;
+            let cutout = if m.texture.is_some() { m.cutout.clamp(0.0, 1.0) } else { 0.0 };
             self.scratch.push((
-                (r.aura, !r.cast_shadows || r.aura, r.mesh),
+                (r.aura, !r.cast_shadows || r.aura, cutout > 0.0, r.mesh),
                 InstanceRaw {
                     model: t.matrix().to_cols_array_2d(),
                     normal: t.normal_matrix().to_cols_array_2d(),
@@ -1277,7 +1336,7 @@ impl Renderer {
                         m.detail_scale.max(1e-3),
                         (m.texture_mapping == TextureMapping::Triplanar && m.texture.is_some()) as u32 as f32,
                     ],
-                    wind: [m.wind.max(0.0), 0.0, 0.0, 0.0],
+                    wind: [m.wind.max(0.0), cutout, m.translucency.max(0.0), 0.0],
                 },
             ));
         }
@@ -1291,8 +1350,8 @@ impl Renderer {
         if !raw.is_empty() {
             self.queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&raw));
         }
-        // Batches of (aura, no_shadow, mesh); shadow casters sort first, auras last.
-        let mut batches: Vec<((bool, bool, MeshHandle), std::ops::Range<u32>)> = Vec::new();
+        // Batches of (aura, no_shadow, cutout, mesh); shadow casters sort first, auras last.
+        let mut batches: Vec<(BatchKey, std::ops::Range<u32>)> = Vec::new();
         for (i, (key, _)) in self.scratch.iter().enumerate() {
             match batches.last_mut() {
                 Some((k, range)) if k == key => range.end = i as u32 + 1,
@@ -1384,6 +1443,7 @@ impl Renderer {
                 None => [0.0, 1.0, 0.0, 0.0],
             },
             sky_params: lighting.physical_sky.map_or([0.0; 4], |p| [p.haze.clamp(0.0, 1.0), p.stars.max(0.0), p.brightness.max(0.0), p.clouds.clamp(0.0, 1.0)]),
+            air: [lighting.physical_sky.map_or(0.0, |p| p.aerial.max(0.0)), 0.0, 0.0, 0.0],
             counts: [count as u32, lighting.soft_shadows as u32, cascade_count as u32, (self.post.is_active() && self.post.reflections > 0.0) as u32],
             points,
         };
@@ -1405,12 +1465,16 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             if lighting.shadows && i < cascade_count {
-                pass.set_pipeline(&self.shadow_pipeline);
                 pass.set_bind_group(0, &self.shadow_bind_group, &[(i as u64 * CASCADE_STRIDE) as u32]);
                 pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-                for ((_, no_shadow, mesh), range) in &batches {
+                let mut current = None;
+                for ((_, no_shadow, cutout, mesh), range) in &batches {
                     if *no_shadow {
                         continue;
+                    }
+                    if current != Some(*cutout) {
+                        pass.set_pipeline(if *cutout { &self.shadow_cutout_pipeline } else { &self.shadow_pipeline });
+                        current = Some(*cutout);
                     }
                     let m = &self.meshes[mesh.0 as usize];
                     pass.set_vertex_buffer(0, m.vertices.slice(..));
@@ -1534,7 +1598,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.main_bind_group, &[]);
             pass.set_pipeline(&self.main_pipeline);
             pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            for ((aura, _, mesh), range) in &batches {
+            for ((aura, _, _, mesh), range) in &batches {
                 if *aura {
                     continue;
                 }
@@ -1551,9 +1615,9 @@ impl Renderer {
             stats.draw_calls += 1;
 
             // Auras over everything.
-            if batches.iter().any(|((aura, _, _), _)| *aura) {
+            if batches.iter().any(|((aura, _, _, _), _)| *aura) {
                 pass.set_pipeline(&self.aura_pipeline);
-                for ((aura, _, mesh), range) in &batches {
+                for ((aura, _, _, mesh), range) in &batches {
                     if !*aura {
                         continue;
                     }

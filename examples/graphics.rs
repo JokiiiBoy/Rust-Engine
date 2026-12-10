@@ -1,9 +1,10 @@
 //! Graphics showcase: a lake among hills with stone ruins, a material gallery,
 //! pines and lanterns, through a full day and night.
 //!
-//! Shows cascaded shadows, the physical sky (sunsets, stars and moon),
-//! animated water, light shafts, depth of field, bloom, ambient occlusion,
-//! ground mist and lamp halos.
+//! Shows cascaded shadows, the physical sky (sunsets, clouds, stars and
+//! moon), aerial perspective, animated water with reflections, cut-out
+//! foliage lit through from behind, wind, light shafts, depth of field,
+//! bloom, ambient occlusion, ground mist and lamp halos.
 //!
 //! cargo run --release --example graphics
 //!
@@ -12,7 +13,7 @@
 //! camera tour, 1-8 toggle effects, H hides the panel, Esc quits.
 //!
 //! Headless screenshots:
-//! cargo run --release --example graphics -- --shot out.png [--time 17.5] [--view 0-3] [--size 1600x900]
+//! cargo run --release --example graphics -- --shot out.png [--time 17.5] [--view 0-3] [--size 1600x900] [--cam x,y,z,tx,ty,tz]
 
 use rust_engine::prelude::*;
 use rust_engine::sdf::fbm;
@@ -74,17 +75,31 @@ fn terrain_mesh() -> Mesh {
         let steep = 1.0 - n.y;
         let p = Vec3::from(v.position);
         let var = fbm(p * 0.15) * 0.5 + 0.5;
-        let sand = srgb(0.76, 0.69, 0.52);
-        let grass = srgb(0.30, 0.42, 0.18).lerp(srgb(0.42, 0.48, 0.2), var);
+        let sand = srgb(0.62, 0.56, 0.42).lerp(srgb(0.74, 0.68, 0.52), smooth(0.0, 0.8, y - WATER_LEVEL));
+        let grass = meadow_color(p.x, p.z);
         let rock = srgb(0.42, 0.40, 0.38).lerp(srgb(0.55, 0.52, 0.48), var);
         let snow = srgb(0.92, 0.93, 0.96);
         let mut c = grass;
         c = c.lerp(sand, 1.0 - smooth(0.3, 1.2, y - WATER_LEVEL));
+        // Bare earth where the slope steepens, then rock.
+        c = c.lerp(srgb(0.36, 0.3, 0.22), smooth(0.14, 0.26, steep) * 0.7);
         c = c.lerp(rock, smooth(0.22, 0.4, steep));
-        c = c.lerp(snow, smooth(22.0, 27.0, y + var * 3.0) * (1.0 - smooth(0.45, 0.6, steep)));
+        c = c.lerp(snow, smooth(27.0, 32.0, y + var * 3.0) * (1.0 - smooth(0.45, 0.6, steep)));
         v.color = c.into();
     }
     m
+}
+
+/// Meadow color at (x, z): lush, dry and dark patches at two scales.
+fn meadow_color(x: f32, z: f32) -> Vec4 {
+    let p = Vec3::new(x, 0.0, z);
+    let broad = fbm(p * 0.025 + Vec3::splat(7.0)) * 0.5 + 0.5;
+    let patch = fbm(p * 0.11 + Vec3::splat(3.0)) * 0.5 + 0.5;
+    let fine = fbm(p * 0.6) * 0.5 + 0.5;
+    let lush = srgb(0.27, 0.4, 0.14);
+    let dry = srgb(0.5, 0.49, 0.25);
+    let dark = srgb(0.19, 0.3, 0.1);
+    lush.lerp(dry, smooth(0.45, 0.75, broad) * 0.8).lerp(dark, smooth(0.5, 0.8, patch) * 0.6) * (0.92 + fine * 0.16)
 }
 
 fn stone() -> Vec4 {
@@ -130,51 +145,314 @@ fn boulder(seed: u32) -> Mesh {
     s.mesh(0.08)
 }
 
-/// A sculpted pine: a tapering trunk and drooping, shaggy tiers of needles.
-fn sculpted_pine(seed: u32) -> Mesh {
-    let mut s = Sculpt::new();
-    let bark = srgb(0.30, 0.21, 0.14);
-    let h = 7.0 + hash(seed) * 3.0;
-    s.add(Shape::capsule(Vec3::ZERO, Vec3::new(0.0, h, 0.0), 0.28, 0.06), bark).noise(0.03, 4.0);
-    let tiers = 6;
-    for k in 0..tiers {
-        let f = k as f32 / (tiers - 1) as f32;
-        let y = 1.6 + f * (h - 2.4);
-        let r = 2.3 * (1.0 - f * 0.78) * (0.9 + hash(seed * 7 + k) * 0.2);
-        let dark = srgb(0.10, 0.22, 0.12);
-        let light = srgb(0.20, 0.36, 0.17);
-        // A cone with a sagging skirt, lumpy like clumps of needles.
-        s.add(Shape::cylinder(1.5 + r * 0.25, r, 0.1, 0.12), dark.lerp(light, f * 0.6)).at(Vec3::new(0.0, y + 0.7, 0.0)).blend(0.25).noise(0.22 * r.sqrt() * 0.6, 2.2);
-        // Sunlit tips on the upper side.
-        s.paint(Shape::cylinder(0.6, r * 0.9, 0.05, 0.1), light).at(Vec3::new(0.0, y + 0.9, 0.0)).noise(0.2, 3.0);
-    }
-    s.mesh(0.13)
+/// A tiny RGBA painter for procedural foliage textures: soft-edged strokes
+/// and leaves composited over a transparent background. Transparent pixels
+/// keep a foliage color, so mip maps don't darken the cut-out edges.
+struct Canvas {
+    n: usize,
+    px: Vec<[f32; 4]>,
 }
 
-/// A broadleaf tree: a forked trunk under a lumpy, clumped crown.
-fn broadleaf(seed: u32) -> Mesh {
+impl Canvas {
+    fn new(n: usize, bleed: Vec3) -> Self {
+        Self { n, px: vec![[bleed.x, bleed.y, bleed.z, 0.0]; n * n] }
+    }
+
+    fn put(&mut self, x: i32, y: i32, cover: f32, color: Vec3) {
+        if x < 0 || y < 0 || x >= self.n as i32 || y >= self.n as i32 || cover <= 0.0 {
+            return;
+        }
+        let p = &mut self.px[y as usize * self.n + x as usize];
+        let c = if p[3] <= 0.0 { color } else { Vec3::new(p[0], p[1], p[2]).lerp(color, cover) };
+        *p = [c.x, c.y, c.z, p[3] + cover * (1.0 - p[3])];
+    }
+
+    /// A tapering stroke from `a` (radius r0, color c0) to `b` (r1, c1).
+    fn stroke(&mut self, a: Vec2, b: Vec2, r0: f32, r1: f32, c0: Vec3, c1: Vec3) {
+        let r = r0.max(r1) + 1.0;
+        let (lo, hi) = (a.min(b) - Vec2::splat(r), a.max(b) + Vec2::splat(r));
+        let ab = b - a;
+        let len2 = ab.length_squared().max(1e-6);
+        for y in lo.y.floor() as i32..=hi.y.ceil() as i32 {
+            for x in lo.x.floor() as i32..=hi.x.ceil() as i32 {
+                let q = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                let t = ((q - a).dot(ab) / len2).clamp(0.0, 1.0);
+                let d = (q - a - ab * t).length();
+                let rad = r0 + (r1 - r0) * t;
+                self.put(x, y, (rad - d + 0.5).clamp(0.0, 1.0), c0.lerp(c1, t));
+            }
+        }
+    }
+
+    /// A pointed leaf from `base` along `dir`, with a lighter midrib and a
+    /// darker, folded half.
+    fn leaf(&mut self, base: Vec2, dir: Vec2, len: f32, width: f32, color: Vec3) {
+        let side = Vec2::new(-dir.y, dir.x);
+        let r = len.max(width);
+        let (lo, hi) = (base - Vec2::splat(r), base + Vec2::splat(r));
+        for y in lo.y.floor() as i32..=hi.y.ceil() as i32 {
+            for x in lo.x.floor() as i32..=hi.x.ceil() as i32 {
+                let q = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - base;
+                let u = q.dot(dir) / len;
+                let v = q.dot(side);
+                if !(0.0..=1.0).contains(&u) {
+                    continue;
+                }
+                let half = width * 0.5 * (std::f32::consts::PI * u.powf(0.75)).sin().max(0.0);
+                let cover = (half - v.abs() + 0.5).clamp(0.0, 1.0);
+                let mut c = color * (0.78 + 0.32 * u) * if v > 0.0 { 1.06 } else { 0.86 };
+                if v.abs() < 0.9 {
+                    c *= 1.18;
+                }
+                self.put(x, y, cover, c);
+            }
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        self.px
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], p[3]].map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))
+            .collect()
+    }
+}
+
+const FOLIAGE_TEX: usize = 512;
+
+/// Twigs with clusters of leaves (sRGB), filling a square card.
+fn leaf_texture() -> Vec<u8> {
+    let n = FOLIAGE_TEX as f32;
+    let mut c = Canvas::new(FOLIAGE_TEX, Vec3::new(0.25, 0.4, 0.1));
+    let twig = Vec3::new(0.3, 0.24, 0.17);
+    let greens = [Vec3::new(0.27, 0.42, 0.1), Vec3::new(0.2, 0.34, 0.08), Vec3::new(0.34, 0.48, 0.13), Vec3::new(0.24, 0.39, 0.12), Vec3::new(0.42, 0.5, 0.15)];
+    let mut k = 0u32;
+    for t in 0..5u32 {
+        let a = -2.6 + t as f32 * 0.55 + (hash(t + 900) - 0.5) * 0.3;
+        let start = Vec2::new(n * 0.5, n * 0.98);
+        let end = start + Vec2::new(a.cos(), a.sin()) * n * (0.5 + hash(t + 910) * 0.25);
+        let end = end.clamp(Vec2::splat(n * 0.08), Vec2::splat(n * 0.92));
+        c.stroke(start, end, 3.0, 1.2, twig, twig * 1.2);
+        let dir = (end - start).normalize();
+        let steps = 9;
+        for i in 1..=steps {
+            let f = i as f32 / steps as f32;
+            let at = start.lerp(end, f);
+            for sgn in [-1.0f32, 1.0] {
+                k += 1;
+                let ang = sgn * (0.75 + hash(k + 20) * 0.5);
+                let d = Vec2::new(dir.x * ang.cos() - dir.y * ang.sin(), dir.x * ang.sin() + dir.y * ang.cos());
+                let len = n * (0.1 + hash(k) * 0.05) * (0.7 + 0.3 * f);
+                c.leaf(at, d, len, len * 0.46, greens[(hash(k + 7) * 4.99) as usize]);
+            }
+        }
+        // A leaf at the tip.
+        k += 1;
+        c.leaf(end, dir, n * 0.13, n * 0.06, greens[(hash(k + 3) * 4.99) as usize]);
+    }
+    c.bytes()
+}
+
+/// A pine bough: a twig along the card (left to right) with side shoots,
+/// all bristling with needles.
+fn needle_texture() -> Vec<u8> {
+    let n = FOLIAGE_TEX as f32;
+    let mut c = Canvas::new(FOLIAGE_TEX, Vec3::new(0.2, 0.33, 0.13));
+    let twig = Vec3::new(0.28, 0.2, 0.13);
+    let dark = Vec3::new(0.15, 0.27, 0.11);
+    let tip = Vec3::new(0.3, 0.45, 0.17);
+    let mut k = 0u32;
+    let needles = |c: &mut Canvas, a: Vec2, b: Vec2, scale: f32, k: &mut u32| {
+        let len = (b - a).length();
+        let dir = (b - a) / len;
+        let mut s = 0.0;
+        while s < len {
+            let at = a + dir * s;
+            for sgn in [-1.0f32, 1.0] {
+                *k += 1;
+                let ang = sgn * (0.75 + hash(*k) * 0.35);
+                let d = Vec2::new(dir.x * ang.cos() - dir.y * ang.sin(), dir.x * ang.sin() + dir.y * ang.cos());
+                let l = n * (0.05 + hash(*k + 3) * 0.025) * scale * (1.0 - 0.45 * s / len);
+                c.stroke(at, at + d * l, 1.2, 0.5, dark, tip.lerp(dark, hash(*k + 5) * 0.5));
+            }
+            s += 3.0;
+        }
+    };
+    let start = Vec2::new(n * 0.02, n * 0.5);
+    let end = Vec2::new(n * 0.97, n * 0.5 + (hash(1) - 0.5) * n * 0.05);
+    let main = (end - start).normalize();
+    for i in 0..7u32 {
+        let f = 0.18 + i as f32 * 0.11;
+        let at = start.lerp(end, f);
+        let sgn = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let ang: f32 = sgn * 0.6;
+        let d = Vec2::new(main.x * ang.cos() - main.y * ang.sin(), main.x * ang.sin() + main.y * ang.cos());
+        let shoot = at + d * n * (0.3 - f * 0.18);
+        c.stroke(at, shoot, 1.6, 0.8, twig, twig);
+        needles(&mut c, at, shoot, 0.85, &mut k);
+    }
+    c.stroke(start, end, 3.0, 1.2, twig, twig);
+    needles(&mut c, start, end, 1.0, &mut k);
+    c.bytes()
+}
+
+/// A tuft of grass blades fanning out from the bottom middle, tallest in
+/// the center, some dry.
+fn grass_texture() -> Vec<u8> {
+    let n = FOLIAGE_TEX as f32;
+    let mut c = Canvas::new(FOLIAGE_TEX, Vec3::new(0.3, 0.42, 0.14));
+    for b in 0..120u32 {
+        // Roots bunched toward the middle.
+        let off = (hash(b + 400) + hash(b + 401) + hash(b + 402)) / 3.0 - 0.5;
+        let x = n * (0.5 + off * 0.8);
+        let center = 1.0 - (off.abs() * 2.0).min(1.0);
+        let h = n * (0.25 + 0.7 * hash(b + 410)) * (0.45 + 0.55 * center);
+        let lean = off * n * 0.9 + (hash(b + 420) - 0.5) * n * 0.2;
+        let dry = hash(b + 430) < 0.12;
+        let base = if dry { Vec3::new(0.42, 0.4, 0.22) } else { Vec3::new(0.14, 0.23, 0.06) };
+        let top = if dry { Vec3::new(0.68, 0.62, 0.38) } else { Vec3::new(0.36, 0.5, 0.15).lerp(Vec3::new(0.48, 0.55, 0.19), hash(b + 440)) };
+        let w = 2.5 + hash(b + 450) * 2.5;
+        let segs = 6;
+        let mut prev = Vec2::new(x, n);
+        for s in 1..=segs {
+            let f = s as f32 / segs as f32;
+            let p = Vec2::new(x + lean * f * f, n - h * f);
+            let f0 = (s - 1) as f32 / segs as f32;
+            c.stroke(prev, p, w * (1.0 - f0 * 0.85), w * (1.0 - f * 0.85), base.lerp(top, f0), base.lerp(top, f));
+            prev = p;
+        }
+    }
+    c.bytes()
+}
+
+/// A flat card both ways round: `right` runs along the texture's u (left to
+/// right), `up` against v (bottom to top). Colors at the left and right edge.
+fn card(m: &mut Mesh, center: Vec3, right: Vec3, up: Vec3, normal: Vec3, left_color: Vec4, right_color: Vec4) {
+    let i = m.vertices.len() as u32;
+    let n = normal.normalize_or(Vec3::Y);
+    m.vertices.push(Vertex::new(center - right + up, n, Vec2::new(0.0, 0.0)).with_color(left_color));
+    m.vertices.push(Vertex::new(center + right + up, n, Vec2::new(1.0, 0.0)).with_color(right_color));
+    m.vertices.push(Vertex::new(center - right - up, n, Vec2::new(0.0, 1.0)).with_color(left_color));
+    m.vertices.push(Vertex::new(center + right - up, n, Vec2::new(1.0, 1.0)).with_color(right_color));
+    m.indices.extend_from_slice(&[i, i + 2, i + 1, i + 1, i + 2, i + 3]);
+    m.indices.extend_from_slice(&[i, i + 1, i + 2, i + 1, i + 3, i + 2]);
+}
+
+/// A random direction on the unit sphere.
+fn sphere_dir(seed: u32) -> Vec3 {
+    let z = hash(seed) * 2.0 - 1.0;
+    let a = hash(seed + 1) * std::f32::consts::TAU;
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    Vec3::new(r * a.cos(), z, r * a.sin())
+}
+
+/// A pine: the trunk (sculpted), and whorls of needle boughs on cards
+/// (drawn with the needle texture). Returns (trunk, boughs).
+fn pine(seed: u32) -> (Mesh, Mesh) {
     let mut s = Sculpt::new();
-    let bark = srgb(0.36, 0.3, 0.24);
-    let h = 3.2 + hash(seed) * 1.2;
-    s.add(Shape::capsule(Vec3::ZERO, Vec3::new(0.0, h, 0.0), 0.32, 0.18), bark).noise(0.04, 3.0);
-    for k in 0..3 {
-        let a = k as f32 * 2.1 + hash(seed + k) * 0.8;
-        let tip = Vec3::new(a.cos() * 1.4, h + 1.3, a.sin() * 1.4);
-        s.add(Shape::capsule(Vec3::new(0.0, h - 0.4, 0.0), tip, 0.16, 0.07), bark).blend(0.15);
+    let bark = srgb(0.3, 0.22, 0.16);
+    let h = 8.0 + hash(seed) * 4.0;
+    s.add(Shape::capsule(Vec3::new(0.0, -0.3, 0.0), Vec3::new(0.0, h, 0.0), 0.3, 0.05), bark).noise(0.03, 5.0);
+    let trunk = s.mesh(0.08);
+
+    let mut m = Mesh::default();
+    let whorls = 14;
+    let mut k = seed * 1000;
+    for w in 0..whorls {
+        let f = w as f32 / (whorls - 1) as f32;
+        let y = 1.8 + f * (h - 2.2);
+        let len = 0.5 + 2.9 * (1.0 - f).powf(1.1) * (0.85 + hash(k) * 0.3);
+        let count = 6 + (hash(k + 1) * 3.0) as u32;
+        let shade = 0.75 + 0.25 * f;
+        for b in 0..count {
+            k += 7;
+            let a = (b as f32 + hash(k) * 0.6) / count as f32 * std::f32::consts::TAU + w as f32 * 0.9;
+            let droop = 0.25 + 0.35 * (1.0 - f) + hash(k + 2) * 0.15;
+            let d = Vec3::new(a.cos(), -droop, a.sin()).normalize();
+            let root = Vec3::new(0.0, y + hash(k + 3) * 0.3, 0.0);
+            let side = d.cross(Vec3::Y).normalize();
+            let normal = d + Vec3::Y * 0.7;
+            let inner = (Vec4::splat(0.55) * shade).with_w(1.0);
+            let outer = (Vec4::ONE * (shade * 1.05)).with_w(1.0);
+            // A flat bough and two tilted ones around it for volume.
+            for tilt in [0.0f32, 0.9, -0.9] {
+                let up = Quat::from_axis_angle(d, tilt) * side * len * 0.36;
+                card(&mut m, root + d * len * 0.5, d * len * 0.5, up, normal, inner, outer);
+            }
+        }
     }
-    let leaf = srgb(0.24, 0.4, 0.14);
-    let leaf_light = srgb(0.42, 0.55, 0.2);
-    for k in 0..9 {
-        let a = k as f32 * 2.4 + hash(seed * 3 + k);
-        let r = if k == 0 { 0.0 } else { 1.3 + hash(seed + k * 5) * 0.7 };
-        let c = Vec3::new(a.cos() * r, h + 1.6 + hash(seed + k * 11) * 1.4 - r * 0.25, a.sin() * r);
-        let size = 1.5 + hash(seed + k * 13) * 0.6;
-        s.add(Shape::sphere(size), leaf.lerp(leaf_light, hash(k + seed * 17) * 0.6)).at(c).blend(0.6).noise(0.38, 2.1);
+    // The leader at the top.
+    for r in [Vec3::X, Vec3::Z] {
+        card(&mut m, Vec3::new(0.0, h + 0.2, 0.0), Vec3::Y * 0.75, r * 0.3, Vec3::Y, Vec4::ONE, Vec4::ONE);
     }
-    // Shade in the hollows underneath.
-    s.paint(Shape::ellipsoid(Vec3::new(4.5, 1.2, 4.5)), srgb(0.13, 0.24, 0.08)).at(Vec3::new(0.0, h + 0.6, 0.0)).noise(0.4, 1.5);
-    s.paint(Shape::ellipsoid(Vec3::new(4.0, 1.6, 4.0)), leaf_light).at(Vec3::new(0.0, h + 3.4, 0.0)).noise(0.3, 2.0);
-    s.mesh(0.14)
+    (trunk, m)
+}
+
+/// A broadleaf tree: a sculpted trunk forking into branches, each ending in
+/// a lobe of leaf cards. Normals point out from the crown, so it shades as
+/// one soft mass; the inside of the crown is darker. Returns (wood, leaves).
+fn leafy_tree(seed: u32) -> (Mesh, Mesh) {
+    let mut s = Sculpt::new();
+    let bark = srgb(0.34, 0.29, 0.24);
+    let h = 3.0 + hash(seed) * 1.4;
+    s.add(Shape::capsule(Vec3::new(0.0, -0.3, 0.0), Vec3::new(0.0, h, 0.0), 0.34, 0.2), bark).noise(0.04, 3.0);
+    let crown = Vec3::new(0.0, h + 2.4, 0.0);
+    let mut lobes = vec![(crown + Vec3::new(0.0, 1.0, 0.0), 2.0)];
+    let count = 6;
+    for k in 0..count {
+        let a = k as f32 / count as f32 * std::f32::consts::TAU + hash(seed * 5 + k) * 0.8;
+        let r = 1.9 + hash(seed * 7 + k) * 0.8;
+        let y = -0.6 + hash(seed * 9 + k) * 1.6;
+        lobes.push((crown + Vec3::new(a.cos() * r, y, a.sin() * r), 1.5 + hash(seed * 11 + k) * 0.5));
+    }
+    for (c, _) in &lobes {
+        let from = Vec3::new(0.0, h - 0.5, 0.0);
+        s.add(Shape::capsule(from, from.lerp(*c, 0.85), 0.17, 0.06), bark).blend(0.15).noise(0.02, 4.0);
+    }
+    let wood = s.mesh(0.09);
+
+    let mut m = Mesh::default();
+    let mut k = seed * 5000;
+    for (c, r) in &lobes {
+        for _ in 0..34 {
+            k += 5;
+            let p = *c + sphere_dir(k) * r * (0.35 + 0.65 * hash(k + 2).sqrt());
+            let q = Quat::from_axis_angle(sphere_dir(k + 3), hash(k + 4) * std::f32::consts::TAU);
+            let size = 0.6 + hash(k + 6) * 0.25;
+            let out = p - crown;
+            let normal = out.normalize_or(Vec3::Y) + Vec3::Y * 0.4;
+            // Ambient occlusion: deep inside the crown, and underneath, is dark.
+            let depth = (out.length() / 3.6).clamp(0.0, 1.0);
+            let ao = (0.35 + 0.65 * smooth(0.1, 0.95, depth)) * (0.72 + 0.28 * smooth(-2.0, 1.5, out.y));
+            let tint = 0.9 + hash(k + 8) * 0.2;
+            let col = (Vec4::ONE * ao * tint).with_w(1.0);
+            card(&mut m, p, q * Vec3::X * size, q * Vec3::Y * size, normal, col, col);
+        }
+    }
+    (wood, m)
+}
+
+/// Grass tuft cards: three crossed, slightly leaning cards with the grass
+/// texture, darker at the roots.
+fn grass_tuft(seed: u32, width: f32, height: f32) -> Mesh {
+    let mut m = Mesh::default();
+    for c in 0..3u32 {
+        let a = c as f32 / 3.0 * std::f32::consts::PI + hash(seed + c) * 0.6;
+        let right = Vec3::new(a.cos(), 0.0, a.sin()) * width * 0.5;
+        let lean = Vec3::new(-a.sin(), 0.0, a.cos()) * (hash(seed + c + 10) - 0.5) * 0.25;
+        let up = (Vec3::Y + lean) * height * 0.5;
+        let i = m.vertices.len();
+        card(&mut m, up, right, up, Vec3::Y, Vec4::ONE, Vec4::ONE);
+        // Roots in the shade of the tuft.
+        for v in &mut m.vertices[i..] {
+            let f = (v.position[1] / height).clamp(0.0, 1.0);
+            let ao = 0.45 + 0.55 * f.sqrt();
+            v.color = [ao, ao, ao, 1.0];
+            // Normals lean outward a little toward the tips.
+            let out = Vec3::new(v.position[0], 0.0, v.position[2]) * 0.6 * f;
+            v.normal = (Vec3::Y * 2.0 + out).normalize().into();
+        }
+    }
+    m
 }
 
 /// A clump of grass blades, each bent and tapering, drawn from both sides.
@@ -227,15 +505,15 @@ fn flower_clump(seed: u32, petal: Vec4) -> Mesh {
 
 /// A gentle grey grain multiplied over the terrain colors.
 fn ground_texture() -> Vec<u8> {
-    let n = 256;
+    let n = 512;
     let mut px = Vec::with_capacity(n * n * 4);
     for y in 0..n {
         for x in 0..n {
             // Tileable: sample a torus in 4D-ish by wrapping the coordinates.
             let (u, v) = (x as f32 / n as f32 * std::f32::consts::TAU, y as f32 / n as f32 * std::f32::consts::TAU);
             let p = Vec3::new(u.cos() * 2.0, u.sin() * 2.0 + v.cos() * 2.0, v.sin() * 2.0);
-            let g = fbm(p * 1.3) * 0.5 + fbm(p * 6.0) * 0.35 + fbm(p * 20.0) * 0.15;
-            let value = (0.92 + g * 0.16).clamp(0.0, 1.0);
+            let g = fbm(p * 1.3) * 0.45 + fbm(p * 6.0) * 0.3 + fbm(p * 24.0) * 0.25;
+            let value = (0.9 + g * 0.3).clamp(0.0, 1.0);
             let b = (value * 255.0) as u8;
             px.extend_from_slice(&[b, b, b, 255]);
         }
@@ -275,7 +553,7 @@ struct Scene {
 
 fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     let terrain = renderer.add_mesh(&terrain_mesh());
-    let grain = renderer.add_texture(&ground_texture(), 256, 256);
+    let grain = renderer.add_texture(&ground_texture(), 512, 512);
     let mut ground_mat = Material::color(1.0, 1.0, 1.0).with_roughness(0.92).with_detail(Detail::Noise, 0.35, 1.6);
     if let Some(t) = grain {
         ground_mat = ground_mat.with_world_texture(t, 5.0);
@@ -341,77 +619,117 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     ));
 
     // Pines, broadleaf trees and boulders.
-    let pines: Vec<MeshHandle> = (0..3).map(|i| renderer.add_mesh(&sculpted_pine(i + 1))).collect();
-    let leafy: Vec<MeshHandle> = (0..2).map(|i| renderer.add_mesh(&broadleaf(i + 7))).collect();
+    let needles = renderer.add_texture(&needle_texture(), FOLIAGE_TEX as u32, FOLIAGE_TEX as u32);
+    let leaves = renderer.add_texture(&leaf_texture(), FOLIAGE_TEX as u32, FOLIAGE_TEX as u32);
+    let grass_tex = renderer.add_texture(&grass_texture(), FOLIAGE_TEX as u32, FOLIAGE_TEX as u32);
+    let foliage = |tex: Option<TextureHandle>, translucency: f32, wind: f32| {
+        let mut m = Material::color(1.0, 1.0, 1.0).with_roughness(0.8).with_translucency(translucency).with_wind(wind);
+        if let Some(t) = tex {
+            m = m.with_texture(t).with_cutout(0.5);
+        }
+        m
+    };
+    let pines: Vec<(MeshHandle, MeshHandle)> = (0..4)
+        .map(|i| {
+            let (t, b) = pine(i + 1);
+            (renderer.add_mesh(&t), renderer.add_mesh(&b))
+        })
+        .collect();
+    let leafy: Vec<(MeshHandle, MeshHandle)> = (0..3)
+        .map(|i| {
+            let (t, b) = leafy_tree(i + 7);
+            (renderer.add_mesh(&t), renderer.add_mesh(&b))
+        })
+        .collect();
     let boulders: Vec<MeshHandle> = (0..3).map(|i| renderer.add_mesh(&boulder(i))).collect();
+    let bark = Material::color(1.0, 1.0, 1.0).with_roughness(0.9).with_detail(Detail::Wood, 0.6, 6.0);
     let mut placed = 0;
-    for i in 0..1600u32 {
-        if placed > 170 {
+    for i in 0..4000u32 {
+        if placed > 420 {
             break;
         }
-        let x = (hash(i * 2) - 0.5) * 190.0;
-        let z = (hash(i * 2 + 1) - 0.5) * 190.0;
+        let x = (hash(i * 2) - 0.5) * 260.0;
+        let z = (hash(i * 2 + 1) - 0.5) * 260.0;
         let y = height(x, z);
         let near_ruins = Vec2::new(x - ruin_center.x, z - ruin_center.z).length() < 12.0;
-        let near_gallery = Vec2::new(x - gallery.x, z - gallery.z).length() < 9.0;
+        let near_gallery = Vec2::new(x - gallery.x, z - gallery.z - 4.0).length() < 14.0;
         let near_mono = Vec2::new(x - mono_at.x, z - mono_at.z).length() < 5.0;
-        if !(WATER_LEVEL + 1.0..=20.0).contains(&y) || near_ruins || near_gallery || near_mono {
+        if !(WATER_LEVEL + 1.0..=26.0).contains(&y) || near_ruins || near_gallery || near_mono {
             continue;
         }
         let slope = (height(x + 1.0, z) - height(x - 1.0, z)).abs() + (height(x, z + 1.0) - height(x, z - 1.0)).abs();
-        if slope > 1.6 {
+        if slope > 1.8 {
+            continue;
+        }
+        // Woods in clumps: thin out where a broad noise says meadow.
+        let woods = fbm(Vec3::new(x, 0.0, z) * 0.03 + Vec3::splat(11.0)) * 0.5 + 0.5;
+        if hash(i + 4242) > smooth(0.35, 0.6, woods) * 0.9 + 0.1 {
             continue;
         }
         placed += 1;
-        let s = 0.7 + hash(i + 999) * 0.7;
+        let s = 0.75 + hash(i + 999) * 0.6;
         let pick = hash(i + 31);
-        if pick < 0.62 {
-            let mesh = pines[(i % 3) as usize];
-            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.1, z)).with_rotation(Quat::from_rotation_y(hash(i) * 6.3)).with_uniform_scale(s), MeshRenderer::new(mesh, Material::color(1.0, 1.0, 1.0).with_roughness(0.85).with_detail(Detail::Fur, 0.5, 5.0).with_wind(0.05))));
-        } else if pick < 0.84 && y < 12.0 {
-            let mesh = leafy[(i % 2) as usize];
-            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.1, z)).with_rotation(Quat::from_rotation_y(hash(i) * 6.3)).with_uniform_scale(s * 0.95), MeshRenderer::new(mesh, Material::color(1.0, 1.0, 1.0).with_roughness(0.9).with_detail(Detail::Noise, 1.0, 7.0).with_wind(0.07))));
+        let rot = Quat::from_rotation_y(hash(i) * 6.3);
+        let at = Vec3::new(x, y - 0.1, z);
+        if pick < 0.6 || y > 13.0 {
+            let (trunk, boughs) = pines[(i % 4) as usize];
+            let t = Transform::from_translation(at).with_rotation(rot).with_uniform_scale(s);
+            world.spawn((t, MeshRenderer::new(trunk, bark.with_wind(0.03))));
+            world.spawn((t, MeshRenderer::new(boughs, foliage(needles, 0.35, 0.03))));
+        } else if pick < 0.88 {
+            let (wood, crown) = leafy[(i % 3) as usize];
+            let t = Transform::from_translation(at).with_rotation(rot).with_uniform_scale(s);
+            world.spawn((t, MeshRenderer::new(wood, bark.with_wind(0.05))));
+            world.spawn((t, MeshRenderer::new(crown, foliage(leaves, 0.8, 0.05))));
         } else {
             let b = boulders[(i % 3) as usize];
-            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.3, z)).with_rotation(Quat::from_rotation_y(hash(i) * 6.3)).with_uniform_scale(s * 1.3), MeshRenderer::new(b, Material::color(1.0, 1.0, 1.0).with_roughness(0.9).with_detail(Detail::Noise, 0.6, 2.5))));
+            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.3, z)).with_rotation(rot).with_uniform_scale(s * 1.3), MeshRenderer::new(b, Material::color(1.0, 1.0, 1.0).with_roughness(0.9).with_detail(Detail::Noise, 0.6, 2.5))));
         }
     }
 
-    // Meadows: grass, wild flowers, and reeds along the shore.
-    let grass: Vec<MeshHandle> = (0..4)
-        .map(|i| {
-            let tip = srgb(0.42, 0.55, 0.2).lerp(srgb(0.55, 0.58, 0.26), hash(i + 300));
-            renderer.add_mesh(&grass_clump(i + 40, 9, 0.55, srgb(0.12, 0.2, 0.06), tip))
-        })
-        .collect();
+    // Meadows: grass tufts tinted like the ground they grow in, wild
+    // flowers, and reeds along the shore.
+    let tufts: Vec<MeshHandle> = (0..4).map(|i| renderer.add_mesh(&grass_tuft(i * 31 + 5, 0.9 + hash(i) * 0.3, 0.5 + hash(i + 9) * 0.25))).collect();
     let flowers: Vec<MeshHandle> = [srgb(0.95, 0.95, 0.9), srgb(0.6, 0.35, 0.85), srgb(0.95, 0.75, 0.15), srgb(0.85, 0.25, 0.3)]
         .iter()
         .enumerate()
         .map(|(i, c)| renderer.add_mesh(&flower_clump(i as u32 + 60, *c)))
         .collect();
     let reeds: Vec<MeshHandle> = (0..2).map(|i| renderer.add_mesh(&grass_clump(i + 80, 12, 1.6, srgb(0.2, 0.25, 0.1), srgb(0.62, 0.58, 0.34)))).collect();
-    let plant = Material::color(1.0, 1.0, 1.0).with_roughness(1.0);
+    let plant = Material::color(1.0, 1.0, 1.0).with_roughness(1.0).with_translucency(0.5);
+    let grass_mat = foliage(grass_tex, 0.4, 1.0).with_roughness(1.0);
     let (mut n_grass, mut n_reeds) = (0, 0);
-    for i in 0..60000u32 {
-        let x = (hash(i * 3 + 7) - 0.5) * 150.0;
-        let z = (hash(i * 3 + 8) - 0.5) * 150.0;
+    for i in 0..160000u32 {
+        let x = (hash(i * 3 + 7) - 0.5) * 170.0;
+        let z = (hash(i * 3 + 8) - 0.5) * 170.0;
         let y = height(x, z);
         let slope = (height(x + 0.5, z) - height(x - 0.5, z)).abs() + (height(x, z + 0.5) - height(x, z - 0.5)).abs();
         let rot = Quat::from_rotation_y(hash(i * 3 + 9) * 6.3);
         let scale = 0.75 + hash(i + 77) * 0.6;
         let near_gallery = Vec2::new(x - gallery.x, z - gallery.z).length() < 7.0;
-        if (WATER_LEVEL - 0.25..WATER_LEVEL + 0.45).contains(&y) && slope < 0.9 && n_reeds < 700 && hash(i + 5) < 0.5 {
+        if (WATER_LEVEL - 0.25..WATER_LEVEL + 0.45).contains(&y) && slope < 0.9 && n_reeds < 900 && hash(i + 5) < 0.5 {
             n_reeds += 1;
             world.spawn((Transform::from_translation(Vec3::new(x, y - 0.05, z)).with_rotation(rot).with_uniform_scale(scale), MeshRenderer::new(reeds[(i % 2) as usize], plant.with_wind(0.5)).without_shadows()));
-        } else if (WATER_LEVEL + 0.7..14.0).contains(&y) && slope < 0.55 && !near_gallery && n_grass < 11000 {
-            // Denser near the lake and ruins, where the camera usually is.
+        } else if (WATER_LEVEL + 0.6..18.0).contains(&y) && !near_gallery && n_grass < 42000 {
+            // Denser near the lake and ruins, where the camera usually is;
+            // thinning out (not stopping) on steeper ground and up high.
             let d = Vec2::new(x + 4.0, z + 6.0).length();
-            if hash(i + 11) > (1.4 - d / 60.0).clamp(0.2, 1.0) {
+            let keep = (1.5 - d / 70.0).clamp(0.3, 1.0) * smooth(1.0, 0.45, slope) * smooth(18.0, 13.0, y) * smooth(0.6, 1.1, y - WATER_LEVEL);
+            if hash(i + 11) > keep {
                 continue;
             }
             n_grass += 1;
-            let mesh = if hash(i + 19) < 0.07 { flowers[(i % 4) as usize] } else { grass[(i % 4) as usize] };
-            world.spawn((Transform::from_translation(Vec3::new(x, y - 0.03, z)).with_rotation(rot).with_uniform_scale(scale), MeshRenderer::new(mesh, plant.with_wind(1.2)).without_shadows()));
+            let t = Transform::from_translation(Vec3::new(x, y - 0.04, z)).with_rotation(rot).with_uniform_scale(scale);
+            if hash(i + 19) < 0.05 {
+                world.spawn((t, MeshRenderer::new(flowers[(i % 4) as usize], plant.with_wind(1.2)).without_shadows()));
+            } else {
+                // Tint toward the meadow underneath (the texture is already green).
+                let ground = meadow_color(x, z) / srgb(0.27, 0.4, 0.14);
+                let tint = (Vec4::ONE.lerp(ground, 0.8) * 0.72).with_w(1.0);
+                let mut m = grass_mat;
+                m.base_color = tint;
+                world.spawn((t, MeshRenderer::new(tufts[(i % 4) as usize], m).without_shadows()));
+            }
         }
     }
 
@@ -508,6 +826,7 @@ fn apply(fx: &Effects, hours: f32, lighting: &mut Lighting, post: &mut PostSetti
     let night = darkness(&l);
     if let Some(sky) = l.physical_sky.as_mut() {
         sky.clouds = if fx.clouds { 0.42 } else { 0.0 };
+        sky.aerial = if fx.mist { 0.0016 } else { 0.0 };
     }
     if !fx.physical_sky {
         l.physical_sky = None;
@@ -681,7 +1000,7 @@ fn draw_panel(ui: &mut Ui, d: &Demo) {
 }
 
 fn config() -> RendererConfig {
-    RendererConfig { shadow_cascades: 4, shadow_map_size: 2048, texture_size: 256, ..Default::default() }
+    RendererConfig { shadow_cascades: 4, shadow_map_size: 2048, texture_size: 512, ..Default::default() }
 }
 
 fn screenshot(args: &[String]) -> anyhow::Result<()> {
@@ -718,7 +1037,13 @@ fn screenshot(args: &[String]) -> anyhow::Result<()> {
     renderer.post = post;
     animate(&mut world, &scene, 3.0, darkness(&lighting));
     let mut camera = Camera { far: 900.0, fov_y: 55f32.to_radians(), ..Default::default() };
-    let (pos, look) = view_at(view);
+    let (mut pos, mut look) = view_at(view);
+    // --cam x,y,z,tx,ty,tz: any camera position and look-at point.
+    if let Some(v) = arg("--cam").map(|c| c.split(',').filter_map(|n| n.parse::<f32>().ok()).collect::<Vec<_>>()) {
+        if v.len() == 6 {
+            (pos, look) = (Vec3::new(v[0], v[1], v[2]), Vec3::new(v[3], v[4], v[5]));
+        }
+    }
     camera.position = pos;
     camera.look_at(look);
     let start = std::time::Instant::now();

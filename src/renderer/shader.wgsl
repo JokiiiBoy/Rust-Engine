@@ -27,7 +27,8 @@ struct Lights {
     sky: vec4<f32>,           // x = cloud texture layer (0 = none), y = scroll speed, z = time, w = scale
     atmos: vec4<f32>,         // x = point light scattering, y = mist density, z = mist height, w = mist base
     sky_sun: vec4<f32>,       // xyz = toward the sun (physical sky), w = physical sky on
-    sky_params: vec4<f32>,    // x = haze, y = stars, z = brightness
+    sky_params: vec4<f32>,    // x = haze, y = stars, z = brightness, w = clouds
+    air: vec4<f32>,           // x = aerial perspective density per meter
     counts: vec4<u32>,        // x = point light count, y = soft shadows, z = shadow cascades
     points: array<PointLight, 32>,
 };
@@ -64,7 +65,7 @@ struct InstanceIn {
     @location(11) material: vec4<f32>, // roughness, metallic, emissive, unlit
     @location(12) extra: vec4<f32>,    // grid strength, grid cell size
     @location(14) detail: vec4<f32>,   // x = pattern, y = strength, z = scale, w = triplanar texture
-    @location(15) wind: vec4<f32>,     // x = sway strength (0 = still)
+    @location(15) wind: vec4<f32>,     // x = sway strength (0 = still), y = alpha cutout, z = translucency
 };
 
 struct VertexOut {
@@ -78,6 +79,7 @@ struct VertexOut {
     @location(6) local_pos: vec3<f32>,
     @location(7) local_normal: vec3<f32>,
     @location(8) detail: vec4<f32>,
+    @location(9) wind: vec4<f32>,
 };
 
 // Wind: plants lean with the breeze and sway, more toward their tips (by
@@ -111,14 +113,46 @@ fn vs_main(v: VertexIn, i: InstanceIn) -> VertexOut {
     out.local_pos = v.position;
     out.local_normal = v.normal;
     out.detail = i.detail;
+    out.wind = i.wind;
     return out;
+}
+
+fn shadow_clip(v: VertexIn, i: InstanceIn) -> vec4<f32> {
+    let model = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
+    let world = model * vec4<f32>(v.position, 1.0);
+    return shadow_cascade.matrix * vec4<f32>(world.xyz + wind_offset(i.wind.x, v.position.y, i.m3.xyz, shadow_cascade.time.x), 1.0);
 }
 
 @vertex
 fn vs_shadow(v: VertexIn, i: InstanceIn) -> @builtin(position) vec4<f32> {
-    let model = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
-    let world = model * vec4<f32>(v.position, 1.0);
-    return shadow_cascade.matrix * vec4<f32>(world.xyz + wind_offset(i.wind.x, v.position.y, i.m3.xyz, shadow_cascade.time.x), 1.0);
+    return shadow_clip(v, i);
+}
+
+struct ShadowCutoutOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) layer: i32,
+    @location(2) @interpolate(flat) cutout: f32,
+};
+
+// Cut-out foliage in the shadow pass: the texture's alpha decides what casts.
+@vertex
+fn vs_shadow_cutout(v: VertexIn, i: InstanceIn) -> ShadowCutoutOut {
+    var out: ShadowCutoutOut;
+    out.clip = shadow_clip(v, i);
+    out.uv = v.uv * abs(i.extra.w);
+    out.layer = i32(i.extra.z + 0.5);
+    out.cutout = i.wind.y;
+    return out;
+}
+
+@fragment
+fn fs_shadow_cutout(in: ShadowCutoutOut) {
+    // A slightly blurred mip, so sparse needles still cast a soft canopy shadow.
+    let a = textureSampleLevel(textures, texture_sampler, in.uv, in.layer, 1.0).a;
+    if a < in.cutout * 0.8 {
+        discard;
+    }
 }
 
 const PI: f32 = 3.14159265;
@@ -305,12 +339,28 @@ fn fog_color(dir: vec3<f32>) -> vec3<f32> {
     return lights.fog.rgb + lights.sun_color.rgb * glow * (0.4 + 0.6 * (1.0 - smoothstep(0.0, 0.4, sun.y)));
 }
 
+// Aerial perspective: the fraction of a distant surface's light replaced by
+// light scattered in the air in between. Exponential in distance, with the
+// air thinning out with altitude (scale height 180 m above y = 0).
+fn aerial_factor(eye: vec3<f32>, to: vec3<f32>, dist: f32) -> f32 {
+    let h0 = max(eye.y, 0.0) / 180.0;
+    let h1 = max(to.y, 0.0) / 180.0;
+    var density = exp(-h0);
+    if abs(h1 - h0) > 1e-3 {
+        density = (exp(-h0) - exp(-h1)) / (h1 - h0);
+    }
+    return 1.0 - exp(-dist * lights.air.x * density);
+}
+
 // Distance fog, ground mist and lamp halos applied to a tonemapped color.
 fn atmosphere(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
     let eye = camera.position.xyz;
     let dist = distance(eye, world_pos);
     let dir = (world_pos - eye) / max(dist, 1e-4);
-    let fogged = 1.0 - (1.0 - fog_factor(dist)) * (1.0 - mist_factor(eye, world_pos));
+    var fogged = 1.0 - (1.0 - fog_factor(dist)) * (1.0 - mist_factor(eye, world_pos));
+    if lights.sky_sun.w > 0.5 && lights.air.x > 0.0 {
+        fogged = 1.0 - (1.0 - fogged) * (1.0 - aerial_factor(eye, world_pos, dist));
+    }
     let halo = light_scatter(eye, dir, dist);
     return mix(color, fog_color(dir), fogged) + halo;
 }
@@ -674,6 +724,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let scale = in.extra.w;
     let tex_uv = select(in.uv * abs(scale), wuv / max(scale, 1e-3), scale > 0.0);
     var texel = textureSample(textures, texture_sampler, tex_uv, i32(in.extra.z + 0.5));
+    let tex_size = f32(textureDimensions(textures).x);
+    let uv_lod = max(log2(max(length(dpdx(tex_uv)), length(dpdy(tex_uv))) * tex_size), 0.0);
     if in.detail.w > 0.5 {
         // Triplanar in mesh space (sculpted meshes have no UVs).
         let layer = i32(in.extra.z + 0.5);
@@ -684,6 +736,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let ty = textureSampleGrad(textures, texture_sampler, in.local_pos.xz * ts, layer, lpx.xz * ts, lpy.xz * ts);
         let tz = textureSampleGrad(textures, texture_sampler, in.local_pos.xy * ts, layer, lpx.xy * ts, lpy.xy * ts);
         texel = tx * w.x + ty * w.y + tz * w.z;
+    }
+    // Alpha cutout. Mip maps average the alpha away with distance, so the
+    // threshold drops as the texture shrinks, keeping distant leaves full.
+    if in.wind.y > 0.0 && texel.a * (1.0 + uv_lod * 0.35) < in.wind.y {
+        discard;
     }
     var albedo = in.color.rgb * texel.rgb;
     albedo = albedo * (1.0 - in.extra.x * (grid.x * 0.45 + grid.y * 0.08));
@@ -718,7 +775,16 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     // Sun
     let l = normalize(-lights.sun_direction.xyz);
-    color += brdf(n, v, l, albedo, roughness, metallic) * lights.sun_color.rgb * sun_shadow(in.world_pos, n, l);
+    let sun_vis = sun_shadow(in.world_pos, n, l);
+    color += brdf(n, v, l, albedo, roughness, metallic) * lights.sun_color.rgb * sun_vis;
+    // Thin leaves and blades let light through: a soft glow on the side
+    // away from the sun, brightest when looking toward it.
+    if in.wind.z > 0.0 {
+        let through = max(dot(-n, l), 0.0) * 0.35 + pow(max(dot(-v, l), 0.0), 4.0) * 1.2;
+        // Light through a leaf comes out a deeper, warmer green.
+        let tint = albedo * (albedo * 1.6 + vec3<f32>(0.25, 0.3, 0.0));
+        color += tint * lights.sun_color.rgb * sun_vis * through * in.wind.z;
+    }
 
     // Point lights with a smooth range falloff.
     let count = min(lights.counts.x, MAX_POINT_LIGHTS);
@@ -733,7 +799,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     // Ambient: hemispheric diffuse + sky-gradient reflections.
-    let n_dot_v = max(dot(n, v), 1e-4);
+    // Foliage cards share one rounded normal per crown, so half of them face
+    // away from the camera; don't let those catch a grazing sky reflection.
+    let n_dot_v = select(max(dot(n, v), 1e-4), max(abs(dot(n, v)), 0.5), in.wind.z > 0.0);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let f_amb = fresnel_schlick_roughness(n_dot_v, f0, roughness);
     let hemi = mix(lights.ambient_ground.rgb, lights.ambient_sky.rgb, n.y * 0.5 + 0.5);

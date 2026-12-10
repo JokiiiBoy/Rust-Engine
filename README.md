@@ -7,7 +7,8 @@ A small, modular 3D game engine written in Rust. Free to use for any game (MIT l
 | | |
 |---|---|
 | ![Ruins at noon](docs/graphics-ruins.jpg) | ![Material gallery with depth of field](docs/graphics-gallery.jpg) |
-| ![Ruins at night](docs/graphics-night.jpg) | ![Physics demo](docs/screenshot.png) |
+| ![Woods by the lake](docs/graphics-woods.jpg) | ![Ruins at night](docs/graphics-night.jpg) |
+| ![Physics demo](docs/screenshot.png) | |
 
 ## Features
 
@@ -33,6 +34,8 @@ A small, modular 3D game engine written in Rust. Free to use for any game (MIT l
 | **Cascaded shadows** | Up to 4 nested shadow maps around the camera (`RendererConfig::shadow_cascades`, `Lighting::shadow_cascades`): crisp shadows at your feet and shadows from distant hills, blended where the cascades meet and fading out at the far edge. |
 | **Physical sky and time of day** | `Lighting::set_time_of_day(hours)` moves the sun along its path, reddens its light near the horizon, and sets ambient, sky and fog colors; at night a dim blue moonlight takes over. `Lighting::physical_sky` renders the sky from Rayleigh and haze scattering (blue noon, red and gold sunsets, twilight), with a limb-darkened sun disc, a moon and twinkling stars. `PhysicalSky::clouds` (0-1 coverage) adds drifting, self-shadowed clouds lit by the sun: white at noon, glowing at sunset, dark at night. The fog picks up a glow toward the sun. |
 | **Water** | `Material::water(r, g, b)` (`Detail::Water`): rolling, wind-driven waves with sharp crests and fine ripples, sky reflections with Fresnel, sun glints and glitter paths, light glowing through wave faces. Waves too small to see are filtered out, so distant water doesn't shimmer. `PostSettings::reflections` adds screen-space reflections, so ruins, trees and hills mirror in the water (the sky is used where the ray leaves the screen). |
+| **Foliage** | `Material::with_cutout(0.5)` cuts away pixels by the texture's alpha, so leaves, pine boughs and grass can be drawn on flat cards with real gaps between them; their shadows are cut out the same way, and the threshold drops with distance so far trees don't thin out. `Material::with_translucency(amount)` lets sunlight shine through leaves and blades from behind. |
+| **Aerial perspective** | `PhysicalSky::aerial` (~0.002 per meter): the air between you and distant hills fades them into the haze and tints them with the sky's color, golden toward a low sun. The air thins out with altitude. |
 | **Wind** | `Material::with_wind(strength)`: grass, reeds and treetops sway in gusts, and their shadows move with them. Sway grows with height above the model's base. Shiny materials also reflect the sky with its clouds. |
 | **Light shafts, depth of field** | `PostSettings::sun_shafts`: god rays streaming from the sun or moon past trees and ruins. `PostSettings::dof` with `dof_focus` (or autofocus on the middle of the screen) and `dof_range`. `PostSettings::chromatic` for lens fringing toward the edges. |
 | **Headless** | `Renderer::new_headless` + `render_to_image` render to a PNG with no window, for tests, CI and thumbnails. |
@@ -46,7 +49,7 @@ cargo run --release --example screenshot   # renders screenshot.png headlessly
 cargo test                                 # unit + GPU integration tests
 ```
 
-**Graphics demo:** starts on a camera tour around the lake at late afternoon, while the clock runs through the day and night. Hold the right mouse button and use WASD to fly yourself (Space/Q up and down, Shift faster), **C** resumes the tour, **[** and **]** scrub the time of day, **T** pauses the clock, **1-8** toggle cascaded shadows, physical sky, light shafts, depth of field, ambient occlusion, bloom, water waves and fog, **9** water reflections, **0** clouds, **H** hides the panel. Headless screenshots: `cargo run --release --example graphics -- --shot out.png --time 17.5 --view 0` (views 0-3, `--size 1920x1080`, `--dof`, `--off 90` to switch effects off by their keys). The scene has sculpted pines and broadleaf trees, about 11,000 grass clumps with flowers and shoreline reeds, all moving in the wind.
+**Graphics demo:** starts on a camera tour around the lake at late afternoon, while the clock runs through the day and night. Hold the right mouse button and use WASD to fly yourself (Space/Q up and down, Shift faster), **C** resumes the tour, **[** and **]** scrub the time of day, **T** pauses the clock, **1-8** toggle cascaded shadows, physical sky, light shafts, depth of field, ambient occlusion, bloom, water waves and fog, **9** water reflections, **0** clouds, **H** hides the panel. Headless screenshots: `cargo run --release --example graphics -- --shot out.png --time 17.5 --view 0` (views 0-3, `--size 1920x1080`, `--dof`, `--off 90` to switch effects off by their keys). The scene has about 400 trees (pines with needle boughs, broadleaf trees with leaf-card crowns, both painted procedurally at startup) growing in clumps, and about 40,000 grass tufts tinted to match the meadow they stand in, with wild flowers and shoreline reeds, all moving in the wind. `--cam x,y,z,tx,ty,tz` takes a screenshot from any camera position.
 
 **Demo controls:** hold right mouse + move to look · WASD fly · Space/E up · Q/Ctrl down · Shift sprint · scroll changes speed · **left click** shoots a ball · **F** drops a crate where you look · **R** resets · **P** pauses physics · **L** toggles shadows · **Esc** quits.
 
@@ -64,7 +67,10 @@ let config = EngineConfig {
 ctx.lighting.shadow_extent = 110.0;       // the largest cascade's half-size
 ctx.lighting.set_time_of_day(17.5);       // late afternoon: sun, sky, ambient, fog
 ctx.lighting.fog_density = 0.003;
-if let Some(sky) = ctx.lighting.physical_sky.as_mut() { sky.clouds = 0.42; } // cloud coverage
+if let Some(sky) = ctx.lighting.physical_sky.as_mut() {
+    sky.clouds = 0.42;   // cloud coverage
+    sky.aerial = 0.0016; // distant hills fade into the haze
+}
 ctx.renderer.post = PostSettings {
     sun_shafts: 1.0,
     reflections: 0.9,                              // screen-space reflections on water
@@ -74,6 +80,8 @@ ctx.renderer.post = PostSettings {
 };
 let water = Material::water(0.04, 0.16, 0.2);     // on a flat plane
 let grass = Material::default().with_wind(1.2);   // sways in the wind
+// Leaves on cards: a texture with alpha, cut out, lit through from behind.
+let leaves = Material::default().with_texture(leaf_tex).with_cutout(0.5).with_translucency(0.8);
 ```
 
 ## Old-school rendering

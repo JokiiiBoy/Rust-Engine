@@ -74,6 +74,13 @@ pub struct Material {
     /// mesh origin, growing with the square of height. ~1 for grass, ~0.05
     /// for trees.
     pub wind: f32,
+    /// Alpha cutout (0 = off): pixels whose texture alpha is below this are
+    /// cut away, in the shadows too. For leaves, needles and grass on flat
+    /// cards. Uses the mesh UVs ([`Material::with_texture`]).
+    pub cutout: f32,
+    /// Sunlight shining through thin surfaces such as leaves and grass (0 =
+    /// none, ~0.5-1 for foliage): they glow when lit from behind.
+    pub translucency: f32,
 }
 
 impl Default for Material {
@@ -89,6 +96,8 @@ impl Default for Material {
             detail_strength: 0.0,
             detail_scale: 1.0,
             wind: 0.0,
+            cutout: 0.0,
+            translucency: 0.0,
         }
     }
 }
@@ -116,6 +125,17 @@ impl Material {
     pub fn with_grid(mut self, strength: f32, cell_size: f32) -> Self {
         self.grid = strength;
         self.grid_size = cell_size;
+        self
+    }
+    /// Cut away pixels whose texture alpha is below `threshold` (~0.5), for
+    /// foliage on flat cards. Needs a texture with alpha ([`Material::with_texture`]).
+    pub fn with_cutout(mut self, threshold: f32) -> Self {
+        self.cutout = threshold;
+        self
+    }
+    /// Let sunlight through from behind, for leaves and grass (0-1).
+    pub fn with_translucency(mut self, amount: f32) -> Self {
+        self.translucency = amount;
         self
     }
     /// Texture using the mesh's UVs.
@@ -179,11 +199,15 @@ pub struct PhysicalSky {
     /// Cloud cover, 0 (clear) to 1 (overcast): a drifting layer lit by the
     /// sun, with glowing edges near it.
     pub clouds: f32,
+    /// Aerial perspective (0 = off): air between the camera and distant
+    /// land, per meter (~0.004). Far hills fade into the haze and take on
+    /// the sky's color; the air thins out with altitude.
+    pub aerial: f32,
 }
 
 impl Default for PhysicalSky {
     fn default() -> Self {
-        Self { sun: Vec3::new(0.3, 0.6, 0.3).normalize(), haze: 0.3, stars: 1.0, brightness: 1.0, clouds: 0.0 }
+        Self { sun: Vec3::new(0.3, 0.6, 0.3).normalize(), haze: 0.3, stars: 1.0, brightness: 1.0, clouds: 0.0, aerial: 0.0 }
     }
 }
 
