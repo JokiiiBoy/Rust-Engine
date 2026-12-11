@@ -229,12 +229,12 @@ fn jungle_bark_texture() -> Vec<u8> {
         c = mix3(c, Vec3::new(0.72, 0.72, 0.66), l1 * 0.75);
         let l2 = smooth(0.58, 0.66, pfbm(u, v, 6, 6, 4, 85));
         c = mix3(c, Vec3::new(0.34, 0.42, 0.22), l2 * 0.8);
-        // Lenticels: short horizontal dashes.
-        let dash = smooth(0.8, 0.9, pnoise(u, v, 24, 140, 86));
-        c *= 1.0 - dash * 0.35;
+        // Lenticels: short horizontal dashes, in patches.
+        let dash = smooth(0.82, 0.92, pnoise(u + warp * 2.0, v, 31, 150, 86)) * smooth(0.35, 0.6, pfbm(u, v, 5, 5, 3, 88));
+        c *= 1.0 - dash * 0.3;
         // Vertical fissures.
-        let (f1, f2, _) = pworley(u + warp, v, 12, 2, 87);
-        c * (1.0 - (1.0 - smooth(0.0, 0.05, f2 - f1)) * 0.4)
+        let (f1, f2, _) = pworley(u + warp * 3.0, v, 9, 2, 87);
+        c * (1.0 - (1.0 - smooth(0.0, 0.035, f2 - f1)) * 0.3)
     })
 }
 
@@ -253,31 +253,47 @@ fn lift(mut c: Canvas, k: Vec3) -> Vec<u8> {
 /// Rainforest canopy: sprays of big glossy leaves with drip tips.
 fn canopy_texture() -> Vec<u8> {
     let n = FOLIAGE_TEX as f32;
-    let mut c = Canvas::new(FOLIAGE_TEX, Vec3::new(0.12, 0.25, 0.06));
-    let twig = Vec3::new(0.28, 0.24, 0.15);
-    let greens = [Vec3::new(0.14, 0.3, 0.05), Vec3::new(0.1, 0.24, 0.05), Vec3::new(0.2, 0.36, 0.07), Vec3::new(0.16, 0.32, 0.09), Vec3::new(0.3, 0.4, 0.1)];
-    let mut k = 0u32;
-    for t in 0..4u32 {
-        let a = -2.5 + t as f32 * 0.65 + (hash(t + 700) - 0.5) * 0.3;
-        let start = Vec2::new(n * 0.5, n * 0.98);
-        let end = (start + Vec2::new(a.cos(), a.sin()) * n * (0.55 + hash(t + 710) * 0.2)).clamp(Vec2::splat(n * 0.1), Vec2::splat(n * 0.9));
-        c.stroke(start, end, 3.0, 1.4, twig, twig * 1.2);
-        let dir = (end - start).normalize();
-        for i in 1..=6 {
-            let f = i as f32 / 6.0;
-            let at = start.lerp(end, f);
-            for sgn in [-1.0f32, 1.0] {
-                k += 1;
-                let ang = sgn * (0.6 + hash(k + 30) * 0.5);
-                let d = Vec2::new(dir.x * ang.cos() - dir.y * ang.sin(), dir.x * ang.sin() + dir.y * ang.cos());
-                let len = n * (0.17 + hash(k) * 0.06) * (0.75 + 0.25 * f);
-                c.leaf(at, d, len, len * 0.38, greens[(hash(k + 7) * 4.99) as usize]);
+    let mut c = Canvas::new(FOLIAGE_TEX, Vec3::new(0.16, 0.3, 0.08));
+    let twig = Vec3::new(0.3, 0.26, 0.17);
+    // Glossy dark, mid, young bright and the odd old yellowing leaf.
+    let greens = [Vec3::new(0.11, 0.26, 0.05), Vec3::new(0.16, 0.33, 0.07), Vec3::new(0.21, 0.38, 0.08), Vec3::new(0.32, 0.47, 0.12), Vec3::new(0.42, 0.42, 0.12)];
+    let weights = [0.25, 0.3, 0.25, 0.14, 0.06];
+    let pick = |h: f32| {
+        let mut acc = 0.0;
+        for (i, w) in weights.iter().enumerate() {
+            acc += w;
+            if h < acc {
+                return greens[i];
             }
         }
+        greens[0]
+    };
+    let mut k = 0u32;
+    // Five twigs fanning up from the bottom, each with alternate leaves
+    // spaced so they barely overlap: crowns show gaps and single leaves.
+    for t in 0..5u32 {
+        let a = -2.78 + t as f32 * 0.53 + (hash(t + 700) - 0.5) * 0.2;
+        let start = Vec2::new(n * 0.5, n * 0.97);
+        let end = (start + Vec2::new(a.cos(), a.sin()) * n * (0.5 + hash(t + 710) * 0.2)).clamp(Vec2::splat(n * 0.1), Vec2::splat(n * 0.9));
+        c.stroke(start, end, 2.6, 1.0, twig, twig * 1.2);
+        let dir = (end - start).normalize();
+        for i in 1..=5 {
+            let f = i as f32 / 5.0;
+            let at = start.lerp(end, 0.15 + 0.85 * f);
+            let sgn = if (i + t) % 2 == 0 { 1.0f32 } else { -1.0 };
+            k += 1;
+            let ang = sgn * (0.75 + hash(k + 30) * 0.35);
+            let d = Vec2::new(dir.x * ang.cos() - dir.y * ang.sin(), dir.x * ang.sin() + dir.y * ang.cos());
+            let len = n * (0.12 + hash(k) * 0.05) * (0.8 + 0.2 * f);
+            // A short stalk, then the leaf.
+            let stalk = at + d * n * 0.012;
+            c.stroke(at, stalk, 1.2, 1.0, twig, twig);
+            c.leaf(stalk, d, len, len * (0.36 + hash(k + 40) * 0.1), pick(hash(k + 7)) * (0.9 + 0.2 * hash(k + 8)));
+        }
         k += 1;
-        c.leaf(end, dir, n * 0.2, n * 0.075, greens[(hash(k + 3) * 4.99) as usize]);
+        c.leaf(end, dir, n * 0.15, n * 0.055, pick(hash(k + 3)));
     }
-    lift(c, Vec3::new(1.5, 1.45, 1.25))
+    lift(c, Vec3::new(1.45, 1.4, 1.25))
 }
 
 /// A palm frond, base at the bottom: a rachis up the middle and long,
@@ -528,6 +544,7 @@ fn rainforest_tree(seed: u32, lod: u32, emergent: bool) -> (Mesh, Mesh) {
     let r0 = if emergent { 0.55 + hash(seed + 1) * 0.15 } else { 0.24 + hash(seed + 1) * 0.08 };
     // The trunk: a few segments, wandering slightly.
     let mut p = Vec3::new(0.0, -0.4, 0.0);
+    let mut trunk = vec![p];
     let segs = 5;
     for i in 0..segs {
         let f = (i + 1) as f32 / segs as f32;
@@ -535,6 +552,7 @@ fn rainforest_tree(seed: u32, lod: u32, emergent: bool) -> (Mesh, Mesh) {
         let (ra, rb) = (r0 * (1.0 - 0.4 * (f - 1.0 / segs as f32)), r0 * (1.0 - 0.4 * f));
         s.add(Shape::capsule(p, next, ra, rb), bark).blend(0.2).noise(r0 * 0.05, 3.0);
         p = next;
+        trunk.push(p);
     }
     let top = p;
     if emergent {
@@ -572,6 +590,34 @@ fn rainforest_tree(seed: u32, lod: u32, emergent: bool) -> (Mesh, Mesh) {
         limb(&mut s, &mut tips, start, dir, h * if emergent { 0.28 } else { 0.36 }, r0 * 0.5, 3, seed * 131 + l * 17, bark, spread);
     }
     let mut wood = s.mesh(if emergent { [0.13, 0.3, 0.6] } else { [0.1, 0.24, 0.5] }[lod]);
+    // Climbers: two or three vines winding loosely up the trunk, hugging it.
+    let trunk_at = |y: f32| -> (Vec3, f32) {
+        let i = trunk.iter().position(|p| p.y >= y).unwrap_or(trunk.len() - 1).max(1);
+        let (a, b) = (trunk[i - 1], trunk[i]);
+        let f = ((y - a.y) / (b.y - a.y).max(1e-3)).clamp(0.0, 1.0);
+        (a.lerp(b, f), r0 * (1.0 - 0.4 * (y / h).clamp(0.0, 1.0)))
+    };
+    let climbers: Vec<Vec<(Vec3, f32)>> = if emergent && lod < 2 {
+        (0..2 + (hash(seed + 50) * 2.0) as u32)
+            .map(|c| {
+                let a0 = hash(seed * 3 + c + 52) * TAU;
+                let turns = 0.4 + hash(seed + c + 51) * 0.6;
+                let top = h * (0.45 + hash(seed + c + 53) * 0.4);
+                (0..=30)
+                    .map(|i| {
+                        let t = i as f32 / 30.0;
+                        let y = t * top - 0.2;
+                        let a = a0 + t * turns * TAU + (t * 17.0 + c as f32).sin() * 0.15;
+                        let (center, r) = trunk_at(y);
+                        let r = r + 0.05;
+                        (center + Vec3::new(a.cos() * r, 0.0, a.sin() * r), 0.045)
+                    })
+                    .collect()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Lianas and a climber spiralling up the trunk (not on the far version).
     if lod < 2 {
         let sides = [6, 4][lod];
@@ -582,17 +628,8 @@ fn rainforest_tree(seed: u32, lod: u32, emergent: bool) -> (Mesh, Mesh) {
             let ground = Vec3::new(tip.x * 0.6, -0.2, tip.z * 0.6) + deflect(Vec3::X, 1.0, seed + v) * 0.8;
             tube(&mut wood, &liana(tip, ground, seed * 41 + v, 0.045), sides, vine);
         }
-        if emergent {
-            let turns = 3.0 + hash(seed + 51) * 2.0;
-            let pts: Vec<(Vec3, f32)> = (0..=40)
-                .map(|i| {
-                    let t = i as f32 / 40.0;
-                    let a = t * turns * TAU + hash(seed + 52) * TAU;
-                    let r = r0 * (1.0 - 0.35 * t) + 0.05;
-                    (Vec3::new(a.cos() * r, t * h * 0.55, a.sin() * r), 0.05)
-                })
-                .collect();
-            tube(&mut wood, &pts, sides, vine);
+        for v in &climbers {
+            tube(&mut wood, v, sides.min(5), vine);
         }
     }
 
@@ -603,7 +640,7 @@ fn rainforest_tree(seed: u32, lod: u32, emergent: bool) -> (Mesh, Mesh) {
     let mut k = seed * 7919;
     for (from, to, len) in &tips {
         let size = (0.9 + len * 0.15).min(1.8);
-        let cards = ((14.0 + len * 5.0).min(30.0) as u32) / [1, 3, 9][lod];
+        let cards = ((11.0 + len * 4.0).min(24.0) as u32) / [1, 3, 9][lod];
         let grow_card = [1.0, 1.7, 2.8][lod];
         for _ in 0..cards.max(1) {
             k += 5;
@@ -616,10 +653,23 @@ fn rainforest_tree(seed: u32, lod: u32, emergent: bool) -> (Mesh, Mesh) {
             let out = p - center;
             let normal = out.normalize_or(Vec3::Y) * 0.6 + Vec3::Y;
             let depth = (out.length() / reach).clamp(0.0, 1.0);
-            let ao = (0.25 + 0.75 * smooth(0.1, 0.9, depth)) * (0.55 + 0.45 * smooth(-3.0, 1.5, out.y));
+            let ao = (0.4 + 0.6 * smooth(0.1, 0.9, depth)) * (0.62 + 0.38 * smooth(-3.0, 1.5, out.y));
             let tint = 0.85 + hash(k + 8) * 0.3;
             let col = (Vec4::new(1.0 - hash(k + 9) * 0.1, 1.0, 0.9, 1.0) * ao * tint).with_w(1.0);
             card(&mut m, p, q * Vec3::X * card_size, q * Vec3::Y * card_size, normal, col, col);
+        }
+    }
+    // Small leaf sprays along the climbers, facing out from the trunk.
+    for v in &climbers {
+        for (i, (p, _)) in v.iter().enumerate().skip(2).step_by(2) {
+            k += 3;
+            let (center, _) = trunk_at(p.y);
+            let out = (*p - center).with_y(0.0).normalize_or(Vec3::X);
+            let side = Vec3::new(-out.z, 0.0, out.x);
+            let size = 0.32 + hash(k) * 0.12 + i as f32 * 0.002;
+            let q = Quat::from_axis_angle(out, (hash(k + 1) - 0.5) * 1.2);
+            let col = (Vec4::ONE * (0.6 + hash(k + 2) * 0.3)).with_w(1.0);
+            card(&mut m, *p + out * size * 0.6, q * side * size, q * Vec3::Y * size, out + Vec3::Y * 0.3, col, col);
         }
     }
     (wood, m)
@@ -862,11 +912,45 @@ fn weathered(seed: u32, center: Vec3, collapse: f32) -> Option<(Vec3, Quat, Vec4
     let slump = collapse * 0.25;
     let off = Vec3::new(hash(seed + 1) - 0.5, (hash(seed + 2) - 0.5) * 0.3 - slump, hash(seed + 3) - 0.5) * 0.05;
     let rot = Quat::from_rotation_y((hash(seed + 4) - 0.5) * 0.03) * Quat::from_rotation_x((hash(seed + 5) - 0.5) * (0.025 + slump)) * Quat::from_rotation_z((hash(seed + 6) - 0.5) * (0.025 + slump));
-    let tone = 0.82 + hash(seed + 7) * 0.26;
-    let warm = (hash(seed + 8) - 0.5) * 0.08;
-    let color = Vec4::new(tone + warm, tone, tone - warm, 1.0);
+    // Stones from different beds of the quarry: grey, warm ochre, cool
+    // blue-grey, and the odd dark or algae-stained one.
+    let tone = 0.8 + hash(seed + 7) * 0.28;
+    let kind = hash(seed + 8);
+    let hue = if kind < 0.5 {
+        Vec3::new(1.0, 1.0, 0.98)
+    } else if kind < 0.72 {
+        Vec3::new(1.08, 1.0, 0.84)
+    } else if kind < 0.86 {
+        Vec3::new(0.92, 0.97, 1.04)
+    } else if kind < 0.94 {
+        Vec3::new(0.72, 0.72, 0.7)
+    } else {
+        Vec3::new(0.86, 0.98, 0.78)
+    };
+    let color = (hue * tone).extend(1.0);
     let round = 0.04 + hash(seed + 9) * 0.07;
     Some((center + off, rot, color, round))
+}
+
+/// The parts of the span lo..hi outside the `holes` (sorted, disjoint),
+/// leaving out slivers too thin to be a stone.
+fn cut(lo: f32, hi: f32, holes: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    let mut a = lo;
+    for (h0, h1) in holes {
+        if *h1 <= a || *h0 >= hi {
+            continue;
+        }
+        if *h0 > a {
+            out.push((a, *h0));
+        }
+        a = a.max(*h1);
+    }
+    if hi > a {
+        out.push((a, hi));
+    }
+    out.retain(|(a, b)| b - a > 0.12);
+    out
 }
 
 /// How collapsed the temple is at a spot: a slumped corner on the right
@@ -1064,24 +1148,32 @@ fn temple() -> Vec<Masonry> {
             while t < half - 0.05 {
                 seed += 1;
                 let len = (0.7 + hash(seed + 200) * 0.6).min(half - t);
-                let mid = t + len * 0.5;
+                let (lo, hi) = (t, t + len);
                 t += len + 0.02;
-                // Doorway in front (up to the lintel course), windows on the sides.
-                if side == 0 && mid.abs() < 0.8 + len * 0.45 && c < 5 {
-                    continue;
+                // The doorway in front (between its jambs, up to the
+                // lintel), small windows in the sides.
+                let holes: &[(f32, f32)] = match side {
+                    0 if c < 5 => &[(-1.3, 1.3)],
+                    1 | 3 if (2..4).contains(&c) => &[(-0.3, 0.3)],
+                    _ => &[],
+                };
+                for (a, b) in cut(lo, hi, holes) {
+                    seed += 1;
+                    let center = TEMPLE * Vec3::new(1.0, 0.0, 1.0) + along * ((a + b) * 0.5) + out * (dist - wall * 0.5) + Vec3::Y * (y + course * 0.5);
+                    let Some((p, rot, col, round)) = weathered(seed, center, 0.0) else { continue };
+                    // All faces kept: the shrine has no core behind its walls.
+                    sh.block_hiding(p, along.abs() * (b - a - 0.02) + Vec3::Y * course + out.abs() * wall, rot, col, round.min(0.08), &[]);
                 }
-                if (side == 1 || side == 3) && mid.abs() < 0.5 && (2..4).contains(&c) {
-                    continue;
-                }
-                let center = TEMPLE * Vec3::new(1.0, 0.0, 1.0) + along * mid + out * (dist - wall * 0.5) + Vec3::Y * (y + course * 0.5);
-                let Some((p, rot, col, round)) = weathered(seed, center, 0.0) else { continue };
-                sh.block(p, along.abs() * (len - 0.02) + Vec3::Y * (course - 0.02) + out.abs() * wall, rot, col, round.min(0.12));
             }
         }
     }
-    // The lintel over the door.
+    // The door: tall jamb stones, a threshold and a heavy lintel.
     let front = TEMPLE * Vec3::new(1.0, 0.0, 1.0) - Vec3::Z * (hz - wall * 0.5);
-    sh.block(front + Vec3::Y * (floor + 5.0 * course - 0.1), Vec3::new(2.8, 0.5, wall + 0.1), Quat::from_rotation_z(0.015), srgb(0.9, 0.88, 0.84), 0.06);
+    for sx in [-1.0f32, 1.0] {
+        sh.block(front + Vec3::new(sx * 1.07, floor + 5.0 * course * 0.5, -0.03), Vec3::new(0.44, 5.0 * course - 0.02, wall + 0.06), Quat::from_rotation_y(sx * 0.01), srgb(0.88, 0.87, 0.83), 0.05);
+    }
+    sh.block(front + Vec3::new(0.0, floor + 0.05, -0.1), Vec3::new(1.7, 0.14, wall + 0.25), Quat::IDENTITY, srgb(0.8, 0.78, 0.74), 0.04);
+    sh.block(front + Vec3::Y * (floor + 5.0 * course + 0.2), Vec3::new(3.2, 0.42, wall + 0.14), Quat::from_rotation_z(0.012), srgb(0.9, 0.88, 0.84), 0.06);
     // Corbelled roof: courses stepping in, then a capstone.
     let roof_y = floor + 8.0 * course;
     for c in 0..4 {
@@ -1102,7 +1194,7 @@ fn temple() -> Vec<Masonry> {
                 let center = TEMPLE * Vec3::new(1.0, 0.0, 1.0) + along * (t + len * 0.5) + out * (dist - 0.45) + Vec3::Y * (y + 0.2);
                 t += len + 0.02;
                 let Some((p, rot, col, round)) = weathered(seed, center, 0.0) else { continue };
-                sh.block(p, along.abs() * (len - 0.02) + Vec3::Y * 0.38 + out.abs() * 0.9, rot, col, round.min(0.1));
+                sh.block_hiding(p, along.abs() * (len - 0.02) + Vec3::Y * 0.4 + out.abs() * 0.9, rot, col, round.min(0.08), &[]);
             }
         }
     }
@@ -1116,16 +1208,35 @@ fn temple() -> Vec<Masonry> {
         while t < half - 0.05 {
             seed += 1;
             let len = (0.55 + hash(seed) * 0.3).min(half - t);
-            let mid = t + len * 0.5;
+            let (lo, hi) = (t, t + len);
             t += len + 0.02;
-            // Openings in a lattice.
-            if (1..5).contains(&c) && ((mid / 0.9).round() as i32 + c) % 2 == 0 {
-                continue;
+            // Three square openings through the comb.
+            let holes: &[(f32, f32)] = if (1..4).contains(&c) { &[(-1.65, -1.05), (-0.3, 0.3), (1.05, 1.65)] } else { &[] };
+            for (a, b) in cut(lo, hi, holes) {
+                seed += 1;
+                let mid = (a + b) * 0.5;
+                let center = TEMPLE * Vec3::new(1.0, 0.0, 1.0) + Vec3::new(mid, y + 0.2, 0.0);
+                let Some((p, rot, col, round)) = weathered(seed, center, if c == 5 && mid > 0.5 { 0.9 } else { 0.0 }) else { continue };
+                sh.block_hiding(p, Vec3::new(b - a - 0.02, 0.4, 0.5), rot, col, round.min(0.08), &[]);
             }
-            let center = TEMPLE * Vec3::new(1.0, 0.0, 1.0) + Vec3::new(mid, y + 0.2, 0.0);
-            let Some((p, rot, col, round)) = weathered(seed, center, if c == 5 && mid > 0.5 { 0.9 } else { 0.0 }) else { continue };
-            sh.block(p, Vec3::new(len - 0.02, 0.38, 0.5), rot, col, round.min(0.1));
         }
+    }
+    // The dark chamber inside: no sun reaches it and little sky, so its
+    // walls are near black seen through the doorway.
+    {
+        let c = TEMPLE * Vec3::new(1.0, 0.0, 1.0) + Vec3::Y * (floor + 4.0 * course);
+        let size = Vec3::new((hx - wall) * 2.0 - 0.2, 8.0 * course - 0.1, (hz - wall) * 2.0 - 0.2);
+        let mut room = Mesh::default();
+        room.add_box(Vec3::ZERO, size, Quat::IDENTITY, Vec4::ONE);
+        // Turn the box inside out so its walls face the doorway.
+        for tri in room.indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
+        for v in &mut room.vertices {
+            v.normal = (-Vec3::from(v.normal)).into();
+        }
+        sh.full.append(&room, Mat4::from_translation(c), srgb(0.1, 0.095, 0.09));
+        sh.low.append(&room, Mat4::from_translation(c), srgb(0.1, 0.095, 0.09));
     }
     // The shrine floor, and an altar inside.
     sh.block(TEMPLE * Vec3::new(1.0, 0.0, 1.0) + Vec3::Y * floor, Vec3::new(hx * 2.0 - 0.2, 0.12, hz * 2.0 - 0.2), Quat::IDENTITY, srgb(0.7, 0.68, 0.64), 0.03);
@@ -1148,7 +1259,9 @@ fn temple_root(start: Vec3, dir: Vec2, r0: f32, seed: u32) -> Vec<(Vec3, f32)> {
     let mut y = surface(p);
     let budget = 26.0 + hash(seed) * 10.0;
     while traveled < budget && on_ground < 2.5 + hash(seed + 1) * 3.0 {
-        let r = (r0 * (1.0 - traveled / budget * 0.8)).max(0.04);
+        // Tapering, with knobs and swellings along the way.
+        let knob = 1.0 + 0.16 * (traveled * 2.3 + seed as f32).sin() + 0.1 * (traveled * 5.7 + seed as f32 * 1.3).sin();
+        let r = (r0 * (1.0 - traveled / budget * 0.8)).max(0.04) * knob;
         pts.push((Vec3::new(p.x, y + r * 0.6, p.y), r));
         // Wander.
         let turn = (fbm(Vec3::new(traveled * 0.4, seed as f32 * 3.1, 0.0))) * 0.5;
@@ -1309,7 +1422,96 @@ fn boulder(seed: u32, cell: f32) -> Mesh {
     s.mesh(cell)
 }
 
+/// A lily pad (radius 1, notched, edges turned up a little) appended at
+/// `at` with `radius` and `yaw`.
+fn lily_pad(m: &mut Mesh, at: Vec3, radius: f32, yaw: f32, color: Vec4) {
+    let segs = 18;
+    let notch = 0.32;
+    let base = m.vertices.len() as u32;
+    m.vertices.push(Vertex::new(at, Vec3::Y, Vec2::splat(0.5)).with_color((color * 0.9).with_w(1.0)));
+    for i in 0..=segs {
+        let a = yaw + notch + (TAU - notch * 2.0) * i as f32 / segs as f32;
+        let dir = Vec3::new(a.cos(), 0.0, a.sin());
+        let lift = 0.04 * radius * (1.0 + (a * 5.0).sin() * 0.5);
+        let p = at + dir * radius + Vec3::Y * lift;
+        // Veins radiate from the middle: a little darker at the rim.
+        m.vertices.push(Vertex::new(p, (Vec3::Y * 3.0 - dir).normalize(), Vec2::ZERO).with_color((color * (0.8 + 0.15 * ((i * 7) % 3) as f32 * 0.5)).with_w(1.0)));
+    }
+    for i in 0..segs {
+        // Seen from above: counter-clockwise is center, next, this one.
+        m.indices.extend_from_slice(&[base, base + 2 + i, base + 1 + i]);
+    }
+}
+
+/// A water lily flower: two rings of pointed petals around a yellow heart.
+fn lily_flower(pink: bool, cell: f32) -> Mesh {
+    let mut s = Sculpt::new();
+    let petal = if pink { srgb(0.95, 0.6, 0.72) } else { srgb(0.97, 0.95, 0.92) };
+    for ring in 0..2u32 {
+        let n = 8;
+        for i in 0..n {
+            let a = (i as f32 + ring as f32 * 0.5) / n as f32 * TAU;
+            let out = Vec3::new(a.cos(), 0.0, a.sin());
+            let tilt = if ring == 0 { 0.45 } else { 0.9 };
+            let tip = out * (0.12 - ring as f32 * 0.03) + Vec3::Y * (0.05 + 0.1 * tilt);
+            s.add(Shape::capsule(Vec3::Y * 0.02, tip, 0.02, 0.008), petal).blend(0.01);
+        }
+    }
+    s.add(Shape::sphere(0.03), srgb(0.95, 0.75, 0.15)).at(Vec3::Y * 0.06).blend(0.01);
+    s.mesh(cell)
+}
+
+/// A fallen trunk, broken at both ends, cushioned with moss along the
+/// top and grown with bracket fungi. Lies along x.
+fn fallen_log(seed: u32) -> Sculpt {
+    let mut s = Sculpt::new();
+    let len = 5.0 + hash(seed) * 4.0;
+    let r = 0.32 + hash(seed + 1) * 0.2;
+    let bark = srgb(0.72, 0.7, 0.66);
+    let a = Vec3::new(-len * 0.5, 0.0, 0.0);
+    let b = Vec3::new(len * 0.5, (hash(seed + 2) - 0.5) * 0.2, (hash(seed + 3) - 0.5) * 0.5);
+    s.add(Shape::capsule(a, b, r, r * 0.8), bark).noise(r * 0.08, 2.5);
+    // A snapped-off branch stub or two.
+    for k in 0..2u32 {
+        let at = a.lerp(b, 0.3 + hash(seed * 5 + k) * 0.5);
+        let d = deflect(Vec3::Y, 1.0, seed * 7 + k);
+        s.add(Shape::capsule(at, at + d * (0.4 + hash(seed + k + 9) * 0.5), r * 0.35, r * 0.2), bark).blend(0.1);
+    }
+    // Ragged broken ends.
+    for (end, dir) in [(a, Vec3::NEG_X), (b, Vec3::X)] {
+        s.subtract(Shape::rounded_box(Vec3::new(0.6, 2.0, 2.0), 0.0)).at(end + dir * 0.32).rotated(Quat::from_rotation_y((hash(seed + 20) - 0.5) * 0.6)).noise(0.08, 5.0);
+    }
+    // Moss along the top, and bracket fungi on the sides.
+    s.paint(Shape::capsule(a + Vec3::Y * r, b + Vec3::Y * r, r * 0.9, r * 0.8), srgb(0.42, 0.62, 0.2)).blend(0.15).noise(0.12, 3.0);
+    for f in 0..3 + (hash(seed + 30) * 4.0) as u32 {
+        let k = seed * 31 + f;
+        let at = a.lerp(b, 0.15 + hash(k) * 0.7);
+        let side = if hash(k + 1) < 0.5 { 1.0 } else { -1.0 };
+        let c = if hash(k + 2) < 0.6 { srgb(0.85, 0.78, 0.6) } else { srgb(0.85, 0.5, 0.2) };
+        let size = 0.12 + hash(k + 3) * 0.12;
+        s.add(Shape::ellipsoid(Vec3::new(size, size * 0.25, size * 0.8)), c).at(at + Vec3::new(0.0, (hash(k + 4) - 0.3) * r, side * r * 0.95)).blend(0.03);
+    }
+    s
+}
+
 // ---- Building the scene ----
+
+/// Each tree's own shade of green: yellow-greens, blue-greens, dark
+/// glossy crowns and the occasional one flushing with young leaves.
+fn crown_tint(mut m: Material, seed: u32) -> Material {
+    const TINTS: [Vec3; 6] = [
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(1.12, 1.08, 0.78),
+        Vec3::new(0.84, 0.95, 1.02),
+        Vec3::new(0.8, 0.85, 0.8),
+        Vec3::new(1.05, 1.02, 0.9),
+        Vec3::new(1.25, 1.05, 0.7),
+    ];
+    let t = TINTS[(hash(seed * 7 + 3) * 5.0 + if hash(seed + 11) < 0.07 { 1.0 } else { 0.0 }) as usize % 6];
+    let shade = 0.92 + hash(seed * 5 + 1) * 0.16;
+    m.base_color = (t * shade).extend(1.0);
+    m
+}
 
 struct Firefly {
     entity: Entity,
@@ -1578,8 +1780,8 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
     let clear_of_temple = |x: f32, z: f32, margin: f32| (x - TEMPLE.x).abs().max((z - TEMPLE.z).abs()) > TIERS[0] + margin;
     let in_clearing = |x: f32, z: f32| clearing_dist(x, z) < 30.0;
     let mut trees = 0;
-    for i in 0..12000u32 {
-        if trees > 900 {
+    for i in 0..16000u32 {
+        if trees > 1100 {
             break;
         }
         let x = (hash(i * 2 + 5) - 0.5) * (TERRAIN_SIZE - 20.0);
@@ -1589,7 +1791,7 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
             continue;
         }
         let slope = (height(x + 1.0, z) - height(x - 1.0, z)).abs() + (height(x, z + 1.0) - height(x, z - 1.0)).abs();
-        if slope > 2.4 {
+        if slope > 4.5 {
             continue;
         }
         let near_river = (z - river_z(x)).abs() < river_width(x) + 9.0;
@@ -1611,12 +1813,12 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
             let (w, l) = emergents[(i % 4) as usize];
             let tr = Transform::from_translation(at).with_rotation(rot).with_uniform_scale(0.85 + hash(i + 8) * 0.3);
             world.spawn((tr, MeshRenderer::new(w, bark.with_wind(0.015))));
-            world.spawn((tr, MeshRenderer::new(l, leaf_mat)));
+            world.spawn((tr, MeshRenderer::new(l, crown_tint(leaf_mat, i))));
         } else if pick < 0.7 {
             let (w, l) = understory[(i % 4) as usize];
             let tr = Transform::from_translation(at).with_rotation(rot).with_uniform_scale(0.8 + hash(i + 8) * 0.5);
             world.spawn((tr, MeshRenderer::new(w, bark.with_wind(0.03))));
-            world.spawn((tr, MeshRenderer::new(l, leaf_mat.with_wind(0.06))));
+            world.spawn((tr, MeshRenderer::new(l, crown_tint(leaf_mat.with_wind(0.06), i))));
         } else if pick < 0.85 {
             let (t, f) = palms[(i % 4) as usize];
             let tr = Transform::from_translation(at).with_rotation(rot).with_uniform_scale(0.7 + hash(i + 8) * 0.4);
@@ -1693,6 +1895,87 @@ fn build(renderer: &mut Renderer, world: &mut World) -> Scene {
         }
     }
 
+    // Lily pads and flowers in the still water at the edges of the pool.
+    {
+        let mut pads = Mesh::default();
+        let flowers = [true, false].map(|pink| mesh_lod(renderer, &lily_flower(pink, 0.016), &lily_flower(pink, 0.035), 15.0));
+        let mut clusters = 0;
+        for c in 0..4000u32 {
+            if clusters >= 34 {
+                break;
+            }
+            let x = (hash(c * 3 + 7001) - 0.5) * 140.0;
+            let z = river_z(x) + (hash(c * 3 + 7002) - 0.5) * river_width(x) * 2.2;
+            let depth = WATER_LEVEL - height(x, z);
+            // Shallow, quiet water near the banks, mostly in the pool.
+            let pool = (-((x - 6.0) / 30.0).powi(2)).exp();
+            if !(0.2..1.3).contains(&depth) || hash(c + 7003) > 0.25 + pool {
+                continue;
+            }
+            clusters += 1;
+            let count = 6 + (hash(c + 7004) * 16.0) as u32;
+            for i in 0..count {
+                let k = c * 53 + i * 7;
+                let off = Vec2::new(hash(k) - 0.5, hash(k + 1) - 0.5) * (1.0 + count as f32 * 0.18);
+                let (px, pz) = (x + off.x, z + off.y);
+                if WATER_LEVEL - height(px, pz) < 0.12 {
+                    continue;
+                }
+                let g = srgb(0.22, 0.4, 0.1).lerp(srgb(0.35, 0.45, 0.12), hash(k + 2)) * (0.85 + hash(k + 3) * 0.3);
+                let g = if hash(k + 4) < 0.1 { srgb(0.45, 0.3, 0.15) } else { g };
+                lily_pad(&mut pads, Vec3::new(px, WATER_LEVEL + 0.02, pz), 0.22 + hash(k + 5) * 0.3, hash(k + 6) * TAU, g);
+                if hash(k + 8) < 0.08 {
+                    let f = flowers[(hash(k + 9) * 1.99) as usize];
+                    let t = Transform::from_translation(Vec3::new(px + 0.1, WATER_LEVEL + 0.03, pz)).with_uniform_scale(0.9 + hash(k + 10) * 0.5);
+                    world.spawn((t, MeshRenderer::new(f, Material::color(1.0, 1.0, 1.0).with_roughness(0.6).with_translucency(0.5)).without_shadows().with_cull_distance(60.0)));
+                }
+            }
+        }
+        let h = renderer.add_mesh(&pads);
+        world.spawn((Transform::default(), MeshRenderer::new(h, Material::color(1.0, 1.0, 1.0).with_roughness(0.35)).without_shadows().with_cull_distance(110.0)));
+    }
+    // Boulders in the shallows and along the banks.
+    let mut n_rocks = 0;
+    for i in 0..6000u32 {
+        if n_rocks >= 45 {
+            break;
+        }
+        let x = (hash(i * 3 + 8101) - 0.5) * 200.0;
+        let z = river_z(x) + (hash(i * 3 + 8102) - 0.5) * (river_width(x) * 2.0 + 6.0);
+        let y = height(x, z);
+        if !(-0.9..0.4).contains(&y) || hash(i + 8103) < 0.5 {
+            continue;
+        }
+        n_rocks += 1;
+        let rot = Quat::from_rotation_y(hash(i + 8104) * TAU) * Quat::from_rotation_x((hash(i + 8105) - 0.5) * 0.4);
+        let sc = 0.4 + hash(i + 8106).powi(2) * 1.0;
+        world.spawn((Transform::from_translation(Vec3::new(x, y - 0.35 * sc, z)).with_rotation(rot).with_uniform_scale(sc), MeshRenderer::new(boulders[(i % 3) as usize], rock_mat)));
+    }
+    // Fallen trunks on the forest floor, laid along the ground's slope.
+    {
+        let logs: Vec<MeshHandle> = (0..4).map(|i| sculpt_lod(renderer, &fallen_log(i + 91), 0.06, 0.18, 30.0)).collect();
+        let mut placed = 0;
+        for i in 0..3000u32 {
+            if placed >= 40 {
+                break;
+            }
+            let x = (hash(i * 3 + 9101) - 0.5) * 200.0;
+            let z = (hash(i * 3 + 9102) - 0.5) * 200.0;
+            let yaw = hash(i + 9103) * TAU;
+            let along = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+            let (a, b) = (Vec3::new(x, 0.0, z) - along * 3.5, Vec3::new(x, 0.0, z) + along * 3.5);
+            let (ha, hb, hc) = (height(a.x, a.z), height(b.x, b.z), height(x, z));
+            if ha.min(hb) < WATER_LEVEL + 0.6 || (ha - hb).abs() > 1.6 || in_clearing(x, z) || !clear_of_temple(x, z, 6.0) || path_mask(x, z) > 0.1 {
+                continue;
+            }
+            placed += 1;
+            let tilt = ((hb - ha) / 7.0).atan();
+            let rot = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(tilt);
+            let y = (ha + hb + hc) / 3.0 + 0.1;
+            world.spawn((Transform::from_translation(Vec3::new(x, y, z)).with_rotation(rot), MeshRenderer::new(logs[(i % 4) as usize], bark)));
+        }
+    }
+
     // Fireflies over the river and the plaza at dusk and night.
     let mut fireflies = Vec::new();
     for k in 0..14u32 {
@@ -1735,7 +2018,7 @@ fn animate(world: &mut World, scene: &Scene, t: f32, night: f32) {
     for (light, glow, phase) in &scene.braziers {
         let flicker = 0.85 + 0.1 * (t * 9.1 + phase).sin() + 0.05 * (t * 17.3 + phase * 2.0).sin();
         if let Ok(mut l) = world.get::<&mut PointLight>(*light) {
-            l.intensity = 30.0 * night * flicker;
+            l.intensity = 24.0 * night * flicker;
         }
         if let Ok(mut r) = world.get::<&mut MeshRenderer>(*glow) {
             r.material.emissive = 0.1 + 7.0 * night * flicker;
@@ -1785,7 +2068,7 @@ fn apply(fx: &Effects, hours: f32, lighting: &mut Lighting, post: &mut PostSetti
         l.mist_density = 0.006 + 0.014 * morning + 0.04 * night;
         l.mist_height = 2.5 + 2.5 * morning;
         l.mist_base = WATER_LEVEL;
-        l.light_scatter = 0.03 * night;
+        l.light_scatter = 0.014 * night;
     }
     *lighting = l;
     *post = PostSettings {
