@@ -372,10 +372,13 @@ fn light_scatter(origin: vec3<f32>, dir: vec3<f32>, len: f32) -> vec3<f32> {
         let h2 = max(dot(rel, rel) - b * b, 0.0) + 0.25;
         let h = sqrt(h2);
         let range = light.position.w;
-        let window = clamp(1.0 - pow(h / range, 4.0), 0.0, 1.0);
+        // Mist swallows the scattered light within a few meters: the halo is
+        // a glow around the lamp, not a wash over everything in its range.
+        let q = h / range;
+        let window = clamp(1.0 - q * q * q * q, 0.0, 1.0) * exp(-8.0 * q * q);
         let integral = (atan((len - b) / h) + atan(b / h)) / h;
         // A lamp carried by the viewer would just wash out the whole screen.
-        let near = smoothstep(1.5, 4.0, length(rel));
+        let near = smoothstep(2.0, 8.0, length(rel));
         sum += light.color.rgb * integral * window * window * near;
     }
     let s = sum * strength;
