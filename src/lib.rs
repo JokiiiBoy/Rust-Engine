@@ -67,7 +67,7 @@ pub mod prelude {
     pub use crate::app::{run, Context, EngineConfig, Game};
     pub use crate::audio::{Audio, Sound};
     pub use crate::collision::{Axis, Brush, CollisionWorld, Plane, RaySegment, Trace};
-    pub use crate::ui::Ui;
+    pub use crate::ui::{FontId, ImageId, Ui};
     pub use crate::camera::{Camera, FlyCamera};
     pub use crate::components::{Detail, Lighting, Material, MeshRenderer, PhysicalSky, PointLight, TextureMapping};
     pub use crate::sdf::{Sculpt, Shape};

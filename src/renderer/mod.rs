@@ -326,6 +326,12 @@ pub struct Renderer {
 
     ui_pipeline: wgpu::RenderPipeline,
     ui_bind_group: wgpu::BindGroup,
+    ui_layout: wgpu::BindGroupLayout,
+    ui_nearest: wgpu::Sampler,
+    ui_linear: wgpu::Sampler,
+    /// The `Ui::atlas_version` last uploaded (0: the built-in bitmap atlas).
+    ui_atlas_version: u64,
+    ui_atlas: Option<wgpu::Texture>,
     ui_globals: wgpu::Buffer,
     ui_buffer: wgpu::Buffer,
     ui_capacity: usize,
@@ -812,7 +818,7 @@ impl Renderer {
         let ui_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ui layout"),
             entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX),
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -829,7 +835,19 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
+        });
+        let ui_linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui linear sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
         let ui_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui bind group"),
@@ -841,6 +859,7 @@ impl Renderer {
                     resource: wgpu::BindingResource::TextureView(&atlas.create_view(&Default::default())),
                 },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&atlas_sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&ui_linear) },
             ],
         });
         let ui_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
@@ -1028,6 +1047,11 @@ impl Renderer {
             cascade_cache: [None; MAX_CASCADES],
             ui_pipeline,
             ui_bind_group,
+            ui_layout,
+            ui_nearest: atlas_sampler,
+            ui_linear,
+            ui_atlas_version: 0,
+            ui_atlas: None,
             ui_globals,
             ui_buffer,
             ui_capacity,
@@ -1080,6 +1104,54 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
+    }
+
+    /// Send the Ui's font and image atlas to the GPU when it has changed.
+    fn upload_ui_atlas(&mut self, ui: &Ui) {
+        let Some(px) = ui.atlas.as_ref() else { return };
+        if ui.atlas_version == self.ui_atlas_version {
+            return;
+        }
+        let d = crate::ui::DYN_ATLAS;
+        let size = wgpu::Extent3d { width: d, height: d, depth_or_array_layers: 1 };
+        if self.ui_atlas.is_none() {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ui atlas"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.ui_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ui bind group"),
+                layout: &self.ui_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.ui_globals.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&tex.create_view(&Default::default())),
+                    },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.ui_nearest) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.ui_linear) },
+                ],
+            });
+            self.ui_atlas = Some(tex);
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: self.ui_atlas.as_ref().unwrap(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            px,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(d * 4), rows_per_image: Some(d) },
+            size,
+        );
+        self.ui_atlas_version = ui.atlas_version;
     }
 
     fn create_ui_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -1480,7 +1552,15 @@ impl Renderer {
                 self.ui_buffer = Self::create_ui_buffer(&self.device, self.ui_capacity);
             }
             self.queue.write_buffer(&self.ui_buffer, 0, bytemuck::cast_slice(&ui.vertices));
-            let globals = [self.size.0 as f32, self.size.1 as f32, 0.0, 0.0];
+            self.upload_ui_atlas(ui);
+            // zw: the uv corner of the bitmap font, sampled without filtering.
+            let (bx, by) = if ui.atlas.is_some() {
+                let d = crate::ui::DYN_ATLAS as f32;
+                (crate::ui::ATLAS_W as f32 / d, crate::ui::ATLAS_H as f32 / d)
+            } else {
+                (1.0, 1.0)
+            };
+            let globals = [self.size.0 as f32, self.size.1 as f32, bx, by];
             self.queue.write_buffer(&self.ui_globals, 0, bytemuck::cast_slice(&globals));
         }
 

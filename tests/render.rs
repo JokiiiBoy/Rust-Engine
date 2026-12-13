@@ -280,3 +280,26 @@ fn sculpted_mesh_renders_with_a_triplanar_texture() {
     let px = renderer.render_to_image(&world, &camera, &Lighting::default()).get_pixel(24, 24).0;
     assert!(px[0] > 200 && px[1] < 80, "{px:?}");
 }
+
+#[test]
+fn ttf_text_renders_smooth_pixels() {
+    let Ok(mut renderer) = Renderer::new_headless(256, 64) else { return };
+    let world = World::new();
+    let camera = Camera::default();
+    let mut ui = Ui::default();
+    ui.set_size(Vec2::new(256.0, 64.0));
+    ui.rect(0.0, 0.0, 256.0, 64.0, [0.0, 0.0, 0.0, 1.0]);
+    ui.font = Some(ui.load_font(include_bytes!("assets/BarlowCondensed-Medium.ttf")).unwrap());
+    ui.text(8.0, 8.0, 40.0, [1.0, 1.0, 1.0, 1.0], "ZONE 47");
+    let px: Vec<u8> = (0..4u32).flat_map(|_| [255u8, 0, 0, 255]).collect();
+    let img_id = ui.add_image(&px, 2, 2).unwrap();
+    ui.image(img_id, 230.0, 40.0, 20.0, 20.0, [1.0, 1.0, 1.0, 1.0]);
+    let img = renderer.render_to_image_with_ui(&world, &camera, &Lighting::default(), Some(&ui));
+    let lum = |p: [u8; 4]| (p[0] as f32 + p[1] as f32 + p[2] as f32) / (3.0 * 255.0);
+    let bright = img.pixels().filter(|p| lum(p.0) > 0.5 && p.0[1] > 128).count();
+    let soft = img.pixels().filter(|p| (0.1..0.9).contains(&lum(p.0)) && p.0[1] > 20).count();
+    assert!(bright > 150, "bright = {bright}");
+    assert!(soft > 30, "anti-aliased edge pixels = {soft}");
+    let red = img.get_pixel(240, 50).0;
+    assert!(red[0] > 200 && red[1] < 40, "image pixel = {red:?}");
+}

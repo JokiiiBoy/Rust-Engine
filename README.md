@@ -32,7 +32,7 @@ A small, modular 3D game engine written in Rust. Free to use for any game (MIT l
 | **Ambient occlusion** | Screen-space AO from the depth buffer darkens creases, corners and the ground under objects, fading out with distance and fog (`PostSettings::ao`, `ao_radius`, `ao_distance`; works with MSAA on or off). |
 | **Auras** | `MeshRenderer::aura(mesh, r, g, b, strength)` draws a glowing, pulsing silhouette that shows through walls (rim-lit, additive, drawn after everything else). Copy a character's part transforms onto aura entities to outline them behind cover. |
 | **Collision** | Quake-style convex brushes (boxes, ramps, surf ridges, any plane set) with swept-box traces (the basis for FPS character controllers), ray segments through solids (bullet penetration) and brush→mesh generation. `Brush::with_corner_bevels(cut)` adds collision-only 45° planes on a box's vertical edges, so a sliding character glances off a wall's end instead of snagging on the corner. |
-| **UI** | Immediate-mode 2D overlay: solid and gradient rectangles and 8×8 bitmap text (fixed-width or proportional), drawn on top of the 3D scene. |
+| **UI** | Immediate-mode 2D overlay: solid and gradient rectangles, 8×8 bitmap text (fixed-width or proportional), smooth anti-aliased TrueType/OpenType text (`Ui::load_font`, then set `ui.font`; glyphs are rasterized on demand and cached) and images (`Ui::add_image`, `Ui::image`, e.g. item icons rendered from your models), drawn on top of the 3D scene. |
 | **Audio** | One-shot sounds with distance attenuation, stereo panning, inter-ear delay and distance muffling (plus a muffle amount for occlusion), and looping sounds with live volume for music and ambience (default `audio` feature; ALSA on Linux). |
 | **Networking** | serde messages over non-blocking UDP (broadcast capable, for LAN discovery), with simulated latency, jitter and packet loss for testing. |
 | **Cascaded shadows** | Up to 4 nested shadow maps around the camera (`RendererConfig::shadow_cascades`, `Lighting::shadow_cascades`): crisp shadows at your feet and shadows from distant hills, blended where the cascades meet and fading out at the far edge. Soft shadows harden on contact: sharp where an object meets the ground, blurrier further from it (blocker search plus a rotated Poisson-style filter), with the same softness in every cascade. Fully shadowed pixels skip the filter, and the far cascades use half the taps. The third and fourth cascades are redrawn every other frame, alternately, while the sun holds still (`Renderer::stagger_far_cascades`, on by default): they cover distant ground, where a frame's lag doesn't show, and they cost the most. |
@@ -119,6 +119,18 @@ ctx.renderer.set_palette(&my_256_colors);          // then PostSettings { palett
 ctx.lighting.sky_texture = Some(cloud_texture);   // scrolling cloud sky
 let brick = ctx.renderer.add_texture(&rgba_pixels, 64, 64).unwrap();
 let wall = Material::color(1.0, 1.0, 1.0).with_world_texture(brick, 2.0);
+```
+
+## Smooth UI text and images
+
+```rust
+// Once: load a font (any .ttf/.otf) and add images.
+let font = ctx.ui.load_font(include_bytes!("assets/MyFont.ttf"))?;
+let icon = ctx.ui.add_image(&rgba_pixels, 64, 64)?;
+// Each frame:
+ctx.ui.font = Some(font); // None switches back to the 8x8 bitmap font
+ctx.ui.text_shadow(40.0, 30.0, 28.0, [0.9, 0.9, 0.85, 1.0], "Health 100");
+ctx.ui.image(icon, 40.0, 70.0, 48.0, 48.0, [1.0, 1.0, 1.0, 1.0]);
 ```
 
 ## Sculpting models
