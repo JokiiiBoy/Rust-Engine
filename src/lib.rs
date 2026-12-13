@@ -14,6 +14,12 @@
 //!   basis for FPS character controllers.
 //! * **UI / Audio / Networking** – 2D overlay with bitmap text, panned 3D
 //!   sound playback, and serde-over-UDP messaging with lag simulation.
+//! * **Gameplay systems** – grid inventories and loot tables, hazard zones
+//!   and storms, body-part health, simulated ballistics and armor, grid
+//!   navigation, AI perception and behavior, snap-grid base building,
+//!   gathering and crafting, and the raid/extract loop. See [`inventory`],
+//!   [`hazard`], [`health`], [`ballistics`], [`nav`], [`ai`], [`building`],
+//!   [`gather`], [`raid`] and [`save`].
 //! * **Headless rendering** – render a scene straight to an image (tests,
 //!   screenshots, CI).
 //!
@@ -39,16 +45,28 @@
 //! }
 //! ```
 
+pub mod ai;
 pub mod app;
 pub mod audio;
+pub mod ballistics;
+pub mod building;
 pub mod camera;
 pub mod collision;
 pub mod components;
+pub mod gather;
+pub mod hazard;
+pub mod health;
 pub mod input;
+pub mod inventory;
+pub mod loot;
 pub mod mesh;
+pub mod nav;
 pub mod net;
 pub mod physics;
+pub mod raid;
 pub mod renderer;
+pub mod rng;
+pub mod save;
 pub mod sdf;
 pub mod time;
 pub mod transform;

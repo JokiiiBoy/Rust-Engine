@@ -57,6 +57,7 @@ A small, modular 3D game engine written in Rust. Free to use for any game (MIT l
 cargo run --release --example graphics     # graphics showcase: day/night lakeside ruins
 cargo run --release --example jungle       # a jungle valley with an overgrown stepped temple
 cargo run --release --example demo         # interactive physics demo
+cargo run --release --example raid         # headless raid using the gameplay systems (prints a log)
 cargo run --release --example screenshot   # renders screenshot.png headlessly
 cargo test                                 # unit + GPU integration tests
 ```
@@ -136,6 +137,23 @@ s.add(Shape::rounded_box(Vec3::new(0.3, 0.4, 0.18), 0.05), Vec4::new(0.3, 0.2, 0
 let mesh = s.mesh(0.006); // cell size in mesh units: smaller = finer
 let coat = Material::color(1.0, 1.0, 1.0).with_detail(Detail::Fabric, 0.5, 40.0);
 ```
+
+## Gameplay systems: survival and extraction
+
+Engine-side building blocks for a raid-and-extract survival shooter: hazard zones, mutants, loot, gear you can lose, and gathering and building. They're plain Rust data with no rendering, seeded by `rng::Rng` and serde-serializable, so the same code runs a single-player game or an authoritative server that sends state to clients, and saves to disk with `save::save` / `save::load`. `cargo run --release --example raid` plays out a whole raid with all of them and prints what happens.
+
+| Module | What it gives you |
+|---|---|
+| `inventory` | Grid inventories: items take `w x h` cells, rotate, stack, wear down, and can be containers with their own grid (rigs, backpacks, cases) that only take certain tags. `Loadout` equipment slots; `strip_on_death` takes everything except `keep_on_death` slots (the secure container). Weight and value roll up through nested containers. `Store` / `pay` take build, craft and extract costs from any inventory, all or nothing. |
+| `loot` | Weighted loot tables with count and wear ranges and nested tables; `fill` rolls straight into a container grid, biggest items first. |
+| `hazard` | Anomaly fields (sphere, box or cylinder, with falloff) on damage channels such as radiation, burn or shock; traps that charge when something walks in, then discharge with damage and a push or pull; anomalies that drift; steady pulls toward a center. `Detector` gives distance, direction and a beep interval for hazards or hidden points such as artifacts. `Surge`: a zone-wide storm on a random timer, with a warning phase, that hurts anyone not `sheltered` (something solid overhead and on most sides). |
+| `health` | Body parts (`Body::humanoid`: head, thorax, stomach, arms, legs) with vital parts, damage that spreads from destroyed limbs, light and heavy bleeding, fractures, splints and surgery, `ChannelRule::Dose` for radiation that builds up and hurts past a threshold, resistances, survival needs (food, water), pain, and speed and aim-sway penalties. `humanoid_zone` maps a hit point to a part. |
+| `ballistics` | Simulated bullets with drop and drag, buckshot spread, penetration through walls by material and thickness (using `CollisionWorld::ray_segments`), ricochets off grazing hits, damage that falls with speed, and armor classes 1-6 that wear down and turn stopped hits into blunt damage. `Scene` traces brushes (with a material per brush) and capsule `Hitbox`es together. |
+| `nav` | Walkability grid from terrain slope and brush collision, area costs (keep AI out of anomalies), A* with no corner cutting and string-pulled paths, `PathFollower`, and runtime updates when walls are built or destroyed. |
+| `ai` | `Senses` (view cone, distance, light and stance via visibility, line of sight, close-range awareness, hearing) feeding a `Memory` whose awareness builds up gradually, plus `Noise` events such as gunshots. `Brain` runs idle, wander, investigate, chase, attack, flee (when hurt or timid), and returning home past a leash distance, with pack alerts; it returns an `Intent` for your movement and attack code. |
+| `building` | Snap-grid bases: foundations, floors, walls, doorways with doors, windows, stairs, roofs. Stability flows from foundations through walls and out across floors, weakening with height and overhang, and unsupported pieces collapse. Tiers with hit points, costs, upgrades, repair, upkeep and decay, building privilege, and `brushes()` for collision and bullets, each mapped back to its piece. |
+| `gather` | Resource nodes that need the right tool, yield more with better tools, drop rare extras and respawn; a crafting queue with stations, refunds on cancel, and salvage. |
+| `raid` | Raid timer with warnings, extraction points that are always open, open in some raids, open late, cost items or need a key item, with a hold-in-zone countdown that cancels when you step out. Spawns far from other players, missing-in-action at time-out, `settle` to strip gear after death, and `LootBox` containers searched item by item, optionally locked. |
 
 ## Using the engine from another project
 
