@@ -154,6 +154,12 @@ impl Ui {
         self.vertices.clear();
     }
 
+    /// Vertices queued this frame (6 per rectangle, glyph or image); handy
+    /// for tests of drawing code.
+    pub fn vertex_count(&self) -> usize {
+        self.vertices.len()
+    }
+
     /// Size of the texture the uvs refer to.
     fn atlas_dims(&self) -> Vec2 {
         if self.atlas.is_some() {
@@ -535,5 +541,13 @@ mod tests {
             let i = (y * DYN_ATLAS as usize + x) * 4;
             assert_eq!(atlas[i + 3], 255, "uv {:?} not on the solid texel", v.uv);
         }
+    }
+
+    #[test]
+    fn vertex_count_counts_quads() {
+        let mut ui = Ui::default();
+        assert_eq!(ui.vertex_count(), 0);
+        ui.rect(0.0, 0.0, 1.0, 1.0, WHITE);
+        assert_eq!(ui.vertex_count(), 6);
     }
 }
